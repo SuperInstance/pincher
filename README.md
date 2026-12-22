@@ -212,7 +212,8 @@ The CLI:
 |---------|-------------|
 | `pincher status` | Engine health, reflex count, database path |
 | `pincher doctor` | Full diagnostic — ONNX, SQLite, disk, embeddings |
-| `pincher teach` | Interactive: store a new intent→action reflex |
+| `pincher teach` | Interactive: store a new intent→action reflex. With `--pattern` and `--action`: no prompts |
+| `pincher match --input "..."` | Look up the reflex for an intent **without running it** (`--json` for programs) |
 | `pincher do "..."` | Execute natural language through the reflex engine |
 | `pincher reflexes` | List all stored reflexes with confidence scores |
 | `pincher compile` | Compile workspace manifest → WASM reflex |
@@ -224,6 +225,21 @@ The CLI:
 | `pincher run` | Execute a bundle against user input |
 | `pincher publish` | Publish bundle to the reflex registry |
 | `pincher gastrolith` | Checkpoint migration management |
+
+### Using pincher from another program
+
+`do` runs what it finds. When you want the reflex layer's answer but not its hands, use `match`: it prints the action and
+leaves it to you. The action can then be any text your program understands.
+
+```bash
+pincher teach --pattern "bring the intro lights in later" --action '{"cue": "l1", "at_ms": 2500}'
+pincher match --input "bring the intro lights in later" --json
+# {"action":"{\"cue\": \"l1\", \"at_ms\": 2500}","confidence":0.5,"intent":"bring the intro lights in later","match_type":"exact","matched":true,...}
+```
+
+It exits with 5 when nothing is close enough. Logs go to stderr, so stdout is always just the result.
+[superinstance-pchi-plugins](https://github.com/SuperInstance/superinstance-pchi-plugins) uses this to let pincher propose
+changes to a live show that a person then approves.
 
 Every `pincher do` is a learning event. If the intent matches, the reflex fires and confidence rises. If it doesn't, the LLM compiles a new reflex and stores it. Either way, the agent knows more afterward than it did before.
 

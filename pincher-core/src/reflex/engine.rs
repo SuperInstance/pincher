@@ -5,7 +5,9 @@
 
 use crate::db::schema::{self, ReflexRow};
 use crate::embed::Embedder;
-use crate::reflex::matcher::{match_reflex, MatchResult};
+use crate::reflex::matcher::{
+    match_reflex, match_reflex_with_thresholds, MatchResult, MatchThresholds,
+};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -177,12 +179,14 @@ impl ReflexEngine {
         Ok(engine)
     }
 
-    /// Teach the engine a new reflex.
+    /// Teach the engine a new reflex, or change what a known intent does.
+    ///
+    /// Built-in intents keep their action: they are dispatched by name.
     #[instrument(skip(self, action))]
     pub fn teach(&mut self, intent: &str, action: &str) -> EngineResult<Reflex> {
         info!(intent = intent, "Teaching new reflex");
 
-        if let Some(existing) = schema::get_reflex_by_intent(&self.conn, intent)? {
+        if let Some(mut existing) = schema::get_reflex_by_intent(&self.conn, intent)? {
             info!(
                 intent = intent,
                 existing_id = %existing.id,
@@ -191,6 +195,10 @@ impl ReflexEngine {
 
             let embedding = self.embedder.embed(intent)?;
             schema::update_reflex_embedding(&self.conn, &existing.id, &embedding)?;
+            if !is_builtin_intent(intent) && existing.action_sql != action {
+                schema::update_reflex_action(&self.conn, &existing.id, action)?;
+                existing.action_sql = action.to_string();
+            }
             self.record_write_and_checkpoint();
 
             return Ok(Reflex::from(existing));
@@ -276,6 +284,27 @@ impl ReflexEngine {
         };
 
         Ok(execution)
+    }
+
+    /// Find the best reflex for an intent, without running anything.
+    ///
+    /// Classified as in `do_command`, except that anything from `min_similarity` up is
+    /// returned, however far below the usual threshold for `Similar`.
+    ///
+    /// For callers that treat a reflex's action as data, or want to show it to a person
+    /// before it runs. Neither the reflex's use count nor the action log changes.
+    pub fn match_command(&self, intent: &str, min_similarity: f32) -> EngineResult<MatchResult> {
+        let usual = MatchThresholds::default();
+        let thresholds = MatchThresholds {
+            similar: usual.similar.min(min_similarity),
+            ..usual
+        };
+        Ok(match_reflex_with_thresholds(
+            &self.conn,
+            &self.embedder,
+            intent,
+            &thresholds,
+        )?)
     }
 
     /// Execute a specific reflex.
