@@ -37,8 +37,38 @@ enum Commands {
     /// Show current engine status, reflex count, resource state
     Status,
 
-    /// Interactive teach flow: prompt for intent + action, store reflex
-    Teach,
+    /// Store a reflex: from --pattern and --action, or by prompting for both
+    Teach {
+        /// The intent to recognise
+        #[arg(long, requires = "action")]
+        pattern: Option<String>,
+
+        /// What to do: SQL, `$ command`, or any text a caller of `match` will interpret
+        #[arg(long, requires = "pattern")]
+        action: Option<String>,
+
+        /// Print the result as JSON (with --pattern and --action)
+        #[arg(long, requires = "pattern")]
+        json: bool,
+    },
+
+    /// Look an intent up and print the reflex it matches. Never runs it.
+    ///
+    /// Exits with 5 if nothing matches at the threshold.
+    Match {
+        /// The intent to look up
+        #[arg(long)]
+        input: String,
+
+        /// Lowest similarity that counts as a match, 0 to 1. The default is where `do` stops
+        /// calling a match exact.
+        #[arg(long, default_value_t = 0.80, value_parser = similarity)]
+        threshold: f32,
+
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Execute a natural language intent through the reflex engine
     Do { input: String },
@@ -145,12 +175,21 @@ enum GastrolithCommands {
     },
 }
 
+fn similarity(s: &str) -> Result<f32, String> {
+    match s.parse::<f32>() {
+        Ok(v) if (0.0..=1.0).contains(&v) => Ok(v),
+        _ => Err("give a number from 0 to 1".into()),
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
     // Setup logging
     tracing_subscriber::fmt()
         .with_env_filter(&cli.log_level)
+        // stdout is for results, so that `--json` can be piped
+        .with_writer(std::io::stderr)
         .init();
 
     // Resolve ~ in db path
@@ -158,7 +197,17 @@ fn main() -> Result<()> {
 
     match &cli.command {
         Commands::Status => cmd_status(&db_path)?,
-        Commands::Teach => cmd_teach(&db_path)?,
+        Commands::Teach {
+            pattern: Some(pattern),
+            action: Some(action),
+            json,
+        } => cmd_teach_one(&db_path, pattern, action, *json)?,
+        Commands::Teach { .. } => cmd_teach(&db_path)?,
+        Commands::Match {
+            input,
+            threshold,
+            json,
+        } => cmd_match(&db_path, input, *threshold, *json)?,
         Commands::Do { input } => cmd_do(&db_path, input)?,
         Commands::Compile { workspace } => cmd_compile(workspace)?,
         Commands::Mature {
@@ -275,6 +324,66 @@ fn cmd_teach(db_path: &Path) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+/// `pincher teach --pattern <text> --action <text>` — Store one reflex, no prompts.
+fn cmd_teach_one(db_path: &Path, pattern: &str, action: &str, json: bool) -> Result<()> {
+    let (pattern, action) = (pattern.trim(), action.trim());
+    anyhow::ensure!(!pattern.is_empty(), "--pattern is empty");
+    anyhow::ensure!(!action.is_empty(), "--action is empty");
+    let mut engine = ReflexEngine::open(db_path, None).context("Failed to open reflex engine")?;
+    let reflex = engine
+        .teach(pattern, action)
+        .context("Failed to teach reflex")?;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"reflex_id": reflex.id, "status": "created"})
+        );
+    } else {
+        println!("✅ Taught: \"{}\" ({})", reflex.intent, reflex.id);
+    }
+    Ok(())
+}
+
+/// `pincher match --input <text>` — Look up a reflex without running it.
+fn cmd_match(db_path: &Path, input: &str, threshold: f32, json: bool) -> Result<()> {
+    let engine = ReflexEngine::open(db_path, None).context("Failed to open reflex engine")?;
+    let result = engine.match_command(input, threshold)?;
+    let similarity = result.similarity();
+    let kind = if result.is_exact() {
+        "exact"
+    } else if result.is_similar() {
+        "similar"
+    } else {
+        "novel"
+    };
+    let reflex = result.reflex().filter(|_| similarity >= threshold);
+
+    if json {
+        let mut out = serde_json::json!({
+            "matched": reflex.is_some(),
+            "match_type": kind,
+            "similarity": similarity,
+        });
+        if let Some(r) = reflex {
+            out["reflex_id"] = r.id.clone().into();
+            out["intent"] = r.intent.clone().into();
+            out["action"] = r.action_sql.clone().into();
+            out["confidence"] = r.confidence.into();
+        }
+        println!("{out}");
+    } else if let Some(r) = reflex {
+        println!("Matched \"{}\" ({kind}, {similarity:.2})", r.intent);
+        println!("  Action:    {}", r.action_sql);
+        println!("  Reflex ID: {}", r.id);
+    } else {
+        println!("No match at {threshold:.2} (closest: {similarity:.2})");
+    }
+    if reflex.is_none() {
+        std::process::exit(5);
+    }
     Ok(())
 }
 

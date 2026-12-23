@@ -519,6 +519,15 @@ pub fn insert_reflex(
     Ok(())
 }
 
+/// Replace what a reflex does.
+pub fn update_reflex_action(conn: &Connection, id: &str, action_sql: &str) -> SqlResult<()> {
+    conn.execute(
+        "UPDATE reflexes SET action_sql = ?1 WHERE id = ?2",
+        params![action_sql, id],
+    )?;
+    Ok(())
+}
+
 /// Update a reflex's embedding in both tables.
 #[instrument(skip(conn, embedding))]
 pub fn update_reflex_embedding(conn: &Connection, id: &str, embedding: &[f32]) -> SqlResult<()> {

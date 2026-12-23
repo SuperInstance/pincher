@@ -556,8 +556,8 @@ pub fn modularity(g: &TernaryGraph, communities: &[usize]) -> f64 {
     let mut total_pos_weight = 0.0;
     let mut total_neg_weight = 0.0;
 
-    for u in 0..n {
-        for &(_, w) in &g.adj[u] {
+    for neighbors in &g.adj {
+        for &(_, w) in neighbors {
             let weight = i8::from(w) as f64;
             if weight > 0.0 {
                 total_pos_weight += weight;
