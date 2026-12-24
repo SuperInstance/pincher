@@ -189,10 +189,10 @@ Same crab. Bigger shell.
 ## Quick Start
 
 ```bash
-cargo install --locked --git https://github.com/SuperInstance/pincher pincher-cli
+cargo install --locked pincher-cli     # installs the command `pincher`
 ```
 
-Use that form. The `pincher` crate on crates.io is an unrelated project, so `cargo install pincher` will not get you this one.
+Mind the name. The `pincher` crate on crates.io is an unrelated project, so `cargo install pincher` will not get you this one.
 
 ```bash
 # Or build from source
