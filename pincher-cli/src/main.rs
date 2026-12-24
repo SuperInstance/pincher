@@ -395,6 +395,12 @@ fn cmd_do(db_path: &Path, input: &str) -> Result<()> {
 
     match engine.do_command(input) {
         Ok(execution) => {
+            // A match that was not asked for word for word: show it, run nothing.
+            if !execution.executed && execution.reflex_id.is_some() {
+                println!("{}", execution.output);
+                println!("  To run it: pincher do {:?}", execution.intent);
+                std::process::exit(6);
+            }
             println!("✅ Execution result:");
             println!("  Output:     {}", execution.output);
             println!("  Confidence: {:.2}", execution.confidence);
@@ -525,6 +531,10 @@ fn cmd_run(bundle: &Path, input: &str) -> Result<()> {
     println!("[📝] Input: {}", input);
 
     match engine.do_command(input) {
+        Ok(execution) if !execution.executed && execution.reflex_id.is_some() => {
+            println!("{}", execution.output);
+            std::process::exit(6);
+        }
         Ok(execution) => {
             println!("[✅] Execution completed in {}ms", execution.latency_ms);
             println!("  Output: {}", execution.output);

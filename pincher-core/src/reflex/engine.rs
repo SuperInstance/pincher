@@ -81,6 +81,9 @@ pub struct Execution {
     pub match_type: MatchType,
     pub reflex_id: Option<String>,
     pub intent: String,
+    /// Whether the action was run. It is not for a novel intent, nor for a match
+    /// that was not asked for in the reflex's own words.
+    pub executed: bool,
 }
 
 /// How an intent was matched to a reflex.
@@ -107,6 +110,40 @@ impl std::fmt::Display for MatchType {
 /// See [`crate::reflex::confidence::update_confidence`] for details.
 fn update_confidence(current: f64, success: bool) -> f64 {
     crate::reflex::confidence::update_confidence(current, success)
+}
+
+/// Whether `input` asks for this reflex in its own words, so that it may run
+/// without anyone confirming it.
+///
+/// A similarity score is not enough: "stop the server" scores 0.66 against a
+/// taught "start the server", and a reordered or negated request can score
+/// above the 0.80 "exact" threshold. Built-in reflexes take their arguments
+/// after their name.
+fn asked_for(intent: &str, input: &str) -> bool {
+    input == intent
+        || (is_builtin_intent(intent)
+            && input
+                .strip_prefix(intent)
+                .is_some_and(|rest| rest.starts_with(' ')))
+}
+
+/// The answer for a match that needs confirming: what would run, and nothing run.
+fn held(reflex: &ReflexRow, similarity: f32, match_type: MatchType, start: Instant) -> Execution {
+    Execution {
+        output: format!(
+            "[NOT RUN] The closest reflex is \"{}\" (similarity {:.2}%), which is not what was asked, \
+             word for word. Its action is: {}",
+            reflex.intent,
+            similarity * 100.0,
+            reflex.action_sql,
+        ),
+        latency_ms: start.elapsed().as_millis() as i64,
+        confidence: reflex.confidence,
+        match_type,
+        reflex_id: Some(reflex.id.clone()),
+        intent: reflex.intent.clone(),
+        executed: false,
+    }
 }
 
 /// Built-in reflex dispatch table.
@@ -226,6 +263,10 @@ impl ReflexEngine {
     }
 
     /// Process a command intent through the reflex engine.
+    ///
+    /// A reflex is run only when `intent` is its taught text (a built-in: its
+    /// name, then any arguments). Any other match comes back with `executed`
+    /// false, for the caller to show and confirm.
     #[instrument(skip(self))]
     pub fn do_command(&mut self, intent: &str) -> EngineResult<Execution> {
         info!(intent = intent, "Processing command");
@@ -234,6 +275,14 @@ impl ReflexEngine {
         let match_result = match_reflex(&self.conn, &self.embedder, intent)?;
 
         let execution = match match_result {
+            MatchResult::Exact { similarity, reflex } if !asked_for(&reflex.intent, intent) => {
+                held(&reflex, similarity, MatchType::Exact, start)
+            }
+
+            MatchResult::Similar { similarity, reflex } if !asked_for(&reflex.intent, intent) => {
+                held(&reflex, similarity, MatchType::Similar, start)
+            }
+
             MatchResult::Exact { similarity, reflex } => {
                 info!(
                     intent = intent,
@@ -279,6 +328,7 @@ impl ReflexEngine {
                     match_type: MatchType::Novel,
                     reflex_id: None,
                     intent: intent.to_string(),
+                    executed: false,
                 }
             }
         };
@@ -349,6 +399,7 @@ impl ReflexEngine {
             },
             reflex_id: Some(reflex.id.clone()),
             intent: reflex.intent.clone(),
+            executed: true,
         })
     }
 
@@ -393,6 +444,7 @@ impl ReflexEngine {
             match_type,
             reflex_id: Some(reflex.id.clone()),
             intent: reflex.intent.clone(),
+            executed: true,
         })
     }
 
@@ -496,7 +548,14 @@ impl ReflexEngine {
         match crate::security::sandbox::build_sandbox(&manifest) {
             Ok(config) => {
                 match crate::security::sandbox::execute_sandboxed(command, &config) {
-                    Ok(_status) => Ok(format!("Sandboxed command executed: {}", command)),
+                    Ok(status) if status.success() => {
+                        Ok(format!("Sandboxed command executed: {}", command))
+                    }
+                    // Failed inside the sandbox: say so, and do not run it again outside.
+                    Ok(status) => Err(EngineError::Execution(format!(
+                        "Sandboxed command '{}' failed ({})",
+                        command, status
+                    ))),
                     Err(e) => {
                         // Sandbox unavailable — fall back to restricted direct execution
                         debug!(error = %e, "Sandbox execution failed, falling back to restricted Command");
