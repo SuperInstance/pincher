@@ -12,7 +12,7 @@
 
 ---
 
-pincher is a reflex engine. A reflex is what happens when input meets pattern before thought arrives. Most AI systems think first — route every message through an LLM, burn tokens and milliseconds on questions that have already been answered a hundred times. pincher does the opposite. It responds in <50ms, without an LLM, every time, at zero marginal cost. The LLM is the thinking layer. pincher is the *shell* — the fast, durable structure that catches the simple cases so the thinking layer only fires when it needs to.
+pincher is a reflex engine. A reflex is what happens when input meets pattern before thought arrives. Most AI systems think first — route every message through an LLM, burn tokens and milliseconds on questions that have already been answered a hundred times. pincher does the opposite. For what it has been taught, it responds in milliseconds, without an LLM, at zero marginal cost. The LLM is the thinking layer. pincher is the *shell* — the fast, durable structure that catches the simple cases so the thinking layer only fires when it needs to.
 
 There is no question of replacement. Warm-blooded thought and the spinal reflex are not in competition. The cortex teaches the spinal cord. The spinal cord gets faster. The shell protects the signal.
 
@@ -24,60 +24,60 @@ A hermit crab's shell is not its body. The shell is infrastructure — important
 
 pincher is that shell for AI agents. It sits between the agent's intent and the world, intercepting patterns before they reach expensive machinery. Every intent enters the shell. Within a few milliseconds, the shell decides: do I already know how to handle this?
 
-The answer comes from a vector database — every intent the agent has ever encountered, embedded into a 384-dimensional space, scored by confidence. A known reflex fires directly. A semi-known reflex asks for confirmation. An unknown reflex escalates to the LLM, which compiles a new reflex and stores it for next time.
+The answer comes from a vector database — every intent the agent has been taught, embedded into a 384-dimensional space, scored by similarity. A reflex asked for in its own words fires directly. A semi-known one is shown to you and not run. An unknown one is reported as novel: that is the moment for an LLM to compile a new reflex, and that step is not wired in yet.
 
-This is not caching. Caching returns the same answer to the same question. pincher returns the right answer to *similar* questions, because it matches on semantic embedding, not exact string. "Show me what's running" and "what processes are active" map to the same reflex. That's not cache. That's *understanding* — baked into the shell, not farmed out to a model.
+This is meant to be more than caching. Caching returns the same answer to the same question. pincher ranks reflexes by how close their embeddings are, not by exact string, so a question put differently can still find its reflex. "Show me what's running" and "what processes are active" mapping to one reflex is the goal. That's not cache. That's *understanding* — baked into the shell, not farmed out to a model.
+
+**Where that stands: similarity is not meaning.** The default build compares hashed words and letter trigrams. Measured with it:
+
+| Taught | Asked | Score |
+|---|---|---|
+| start the server | stop the server | 0.66 |
+| turn the lights on | do not turn the lights on | 0.82 |
+| copy from backup to live | copy from live to backup | 0.81 |
+| send the report to alice | send the report to bob | 0.81 |
+| show me what's running | what processes are active | under 0.1 |
+
+So a high score can be the opposite request, and a real paraphrase can score nothing. That is why `do` runs a reflex only when you ask in the words you taught, and why a program using `match` should compare the returned `intent` with what it asked (`match_type: "exact"` means a score of 0.80 or more, not the same words). The `onnx` feature swaps in a sentence model. We have not measured it here, and embedding models often [score a sentence and its negation as similar](https://arxiv.org/abs/2504.00584) (preprint).
 
 ```
-                     ┌──────────────────────────────────────┐
-                     │            pincher                    │
-                     │   ┌──────────────────────────────┐   │
-You say ────▶ [1] ──▶│   │  Reflex Engine               │   │
-something     Embed  │   │  ┌─────┐   ┌────────┐       │   │
-             (384D)  │   │  │Match│──▶│Execute  │       │   │
-                     │   │  │≥0.80│   │Directly │       │   │
-                     │   │  └─────┘   └────────┘       │   │
-                     │   │  ┌─────┐   ┌────────┐       │   │
-                     │   │  │Match│──▶│Confirm  │       │   │
-                     │   │  │0.55-│   │+ Execute│       │   │
-                     │   │  │0.80 │   └────────┘       │   │
-                     │   │  └─────┘   ┌────────┐       │   │
-                     │   │  ┌─────┐   │LLM     │       │   │
-                     │   │  │Match│──▶│Compiles│       │   │
-                     │   │  │<0.55│   │New     │       │   │
-                     │   │  └─────┘   │Reflex  │       │   │
-                     │   │            └────────┘       │   │
-                     │   │  ┌──────────────────────┐   │   │
-                     │   │  │ Veto Engine           │   │   │
-                     │   │  │ Security → Sandbox   │   │   │
-                     │   │  └──────────────────────┘   │   │
-                     │   └──────────────────────────────┘   │
-                     │              │                       │
-                     │              ▼                       │
-                     │   ┌──────────────────────────────┐   │
-                     │   │    Reflex Database           │   │
-                     │   │    (SQLite + sqlite-vec)    │   │
-                     │   └──────────────────────────────┘   │
-                     │              │                       │
-                     │              ▼                       │
-                     │   ┌──────────────────────────────┐   │
-                     │   │    .nail Bundle               │   │
-                     │   │    (Portable Agent State)     │   │
-                     │   └──────────────────────────────┘   │
-                     └──────────────────────────────────────┘
+                     ┌──────────────────────────────────────────┐
+                     │               pincher                    │
+You say ────▶ Embed ─┼──▶ Reflex Engine: which reflex is closest?│
+something    (384D)  │                                          │
+                     │   your taught words ──▶ Veto ──▶ Execute │
+                     │                                          │
+                     │   other words, ≥0.55 ──▶ Show it.        │
+                     │                          Do not run.     │
+                     │                                          │
+                     │   < 0.55 ──▶ "Novel intent."             │
+                     │              (LLM compile: not wired in) │
+                     │              │                           │
+                     │              ▼                           │
+                     │   ┌──────────────────────────────┐       │
+                     │   │    Reflex Database           │       │
+                     │   │    (SQLite + sqlite-vec)     │       │
+                     │   └──────────────────────────────┘       │
+                     │              │                           │
+                     │              ▼                           │
+                     │   ┌──────────────────────────────┐       │
+                     │   │    .nail Bundle              │       │
+                     │   │    (Portable Agent State)    │       │
+                     │   └──────────────────────────────┘       │
+                     └──────────────────────────────────────────┘
 ```
 
 Three-tier compute:
 
 ```
-Fast  (ms):   Embedding match + reflex execution (no LLM)
-Medium (s):   Confirmation + optional execution (low confidence)
-Slow   (s):   LLM compilation → new reflex (learning event)
+Fast  (ms):   Your taught words → veto check → execute (no LLM)
+Medium:       A near match → shown to you; you decide
+Slow   (s):   LLM compilation → new reflex (a learning event; not wired in yet)
 ```
 
 **The shell is the design.** Not the agent. The shell. The agent will be replaced. The shell will persist. The agent will forget. The shell will remember. The agent will lose context. The shell will preserve shape.
 
-Every cycle through this engine makes the agent faster and cheaper. The reflex database grows. The match scores climb. The LLM gets called less and less. The spinal cord takes over from the cortex.
+The aim is that every cycle through this engine makes the agent faster and cheaper. The reflex database grows. The match scores climb. The LLM gets called less and less. The spinal cord takes over from the cortex.
 
 ---
 
@@ -103,8 +103,10 @@ The pinch flows through the shell:
 1. **Trigger** — the raw input from the agent
 2. **Embed** — converted to a 384-dimensional vector
 3. **Match** — compared against every known reflex
-4. **Act** — the matched action executes in a sandbox
-5. **Learn** — success strengthens the reflex; failure degrades it
+4. **Act** — if you asked in the taught words, the action runs. Shell actions run under bubblewrap when it is installed, and *without a sandbox* (only a stripped environment) when it is not. Built-in and SQL actions run inside pincher itself
+5. **Learn** — success strengthens the reflex; failure degrades it. (The library's `execute` raises the score; `pincher do` counts and logs the use but does not change it yet)
+
+(The pinch is how to picture a reflex. There is no `Pinch` type in the code.)
 
 The shell is what remains. The coral reef, built from the skeletons of generations. The codebase, edited by a hundred hands. The context window, filled with the debris of earlier conversations. The shell is the accumulated architecture of living things, and that accumulation is what makes future living things possible.
 
@@ -137,7 +139,9 @@ pincher-core/src/
 └── dynamics/     # Carapace dynamics
 ```
 
-Two floors, one shell: the reflex engine PROPOSES matches; the veto floor DISPOSES. A match, however confident, never executes directly — execution requires a disposal: a capability-checked decision recorded by the veto floor. Confidence ranks candidates; it does not authorise them.
+Two floors, one shell: the reflex engine PROPOSES matches; the veto floor DISPOSES. Confidence ranks candidates; it does not authorise them.
+
+That is the design. Today: `do` runs a reflex only if you asked in its own words (a built-in: its name, then arguments); then a short list of forbidden command substrings can refuse it. That list is a backstop, not a capability check, and it is easy to get around, so teach only actions you would run yourself. The capability-checked, recorded decision is still to be built.
 
 #### Feature Flags
 
@@ -147,7 +151,7 @@ Two floors, one shell: the reflex engine PROPOSES matches; the veto floor DISPOS
 | `landlock` | Linux Landlock sandboxing (kernel 5.13+) |
 | `wasmtime` | WASM guest module execution |
 
-Without any features, pincher uses hash-based embedding fallback. It works. It's just less semantically aware — it'll match exact intents perfectly and similar intents less well.
+Without any features, pincher uses hash-based embedding fallback. It works. It's just less semantically aware — it'll match exact intents perfectly and similar intents less well, and it cannot tell a request from its opposite (see the table above).
 
 ---
 
@@ -159,11 +163,11 @@ pincher is the first shell new agents inherit. It is layer 2 of the SuperInstanc
 cudaclaw        ← deployed kernels at fleet scale
 cuda-oxide      ← compile intent to GPU machine code
 flux-core       ← agent cognition as bytecode IR
-pincher         ← reflexes: intent → action, <50ms   ← YOU ARE HERE
+pincher         ← reflexes: intent → action, ms      ← YOU ARE HERE
 open-parallel   ← ternary math: {-1, 0, +1}
 ```
 
-The layers aren't a pipeline. They're a nervous system. pincher is the spinal cord — fast reflexes, no thinking. When pincher encounters something novel, it escalates to [flux-core](https://github.com/SuperInstance/flux-core) (the cortex) for deliberation. When a deliberated response proves reliable, it can be compiled through [cuda-oxide](https://github.com/SuperInstance/cuda-oxide) and deployed via [cudaclaw](https://github.com/SuperInstance/cudaclaw) so thousands of agents can use it at GPU speed.
+The layers aren't a pipeline. They're a nervous system. pincher is the spinal cord — fast reflexes, no thinking. The plan: when pincher encounters something novel, it escalates to [flux-core](https://github.com/SuperInstance/flux-core) (the cortex) for deliberation. When a deliberated response proves reliable, it is compiled through [cuda-oxide](https://github.com/SuperInstance/cuda-oxide) and deployed via [cudaclaw](https://github.com/SuperInstance/cudaclaw) so thousands of agents can use it at GPU speed.
 
 The cortex teaches the spinal cord. The spinal cord gets faster. Learning becomes reflex.
 
@@ -185,7 +189,13 @@ Same crab. Bigger shell.
 ## Quick Start
 
 ```bash
-# Build from source
+cargo install --locked --git https://github.com/SuperInstance/pincher pincher-cli
+```
+
+Use that form. The `pincher` crate on crates.io is an unrelated project, so `cargo install pincher` will not get you this one.
+
+```bash
+# Or build from source
 git clone https://github.com/SuperInstance/pincher.git
 cd pincher
 cargo build --release -p pincher-cli
@@ -200,8 +210,9 @@ First five minutes:
 ```bash
 pincher status                 # Is it alive?
 pincher reflexes               # What does it know?
-pincher do "list files"        # Run intent through the reflex engine
-pincher teach                  # Teach it something new
+pincher teach --pattern "what day is it" --action '$ date'   # Teach it something new
+pincher do "what day is it"    # Runs it
+pincher do "what day is today" # Near, but not your words: shows it, runs nothing (exit 6)
 pincher doctor                 # Full diagnostic
 pincher pack --output crab.nail   # Pack agent state
 ```
@@ -214,11 +225,11 @@ The CLI:
 | `pincher doctor` | Full diagnostic — ONNX, SQLite, disk, embeddings |
 | `pincher teach` | Interactive: store a new intent→action reflex. With `--pattern` and `--action`: no prompts |
 | `pincher match --input "..."` | Look up the reflex for an intent **without running it** (`--json` for programs) |
-| `pincher do "..."` | Execute natural language through the reflex engine |
+| `pincher do "..."` | Run the reflex you name in its taught words. A near match is shown, not run (exit 6) |
 | `pincher reflexes` | List all stored reflexes with confidence scores |
-| `pincher compile` | Compile workspace manifest → WASM reflex |
-| `pincher mature` | Adversarial fuzzing to grow vector coverage |
-| `pincher bench` | Benchmark suite (embed latency, teach/match cycles) |
+| `pincher compile` | Placeholder for workspace → WASM reflex: prints progress, compiles nothing yet |
+| `pincher mature` | Placeholder for adversarial fuzzing: adds no vectors yet |
+| `pincher bench` | Embedding latency benchmark |
 | `pincher shell-info` | Hardware fingerprint of the current machine |
 | `pincher pack` | Bundle agent state → portable `.nail` file |
 | `pincher unpack` | Load a `.nail` bundle onto this machine |
@@ -228,7 +239,7 @@ The CLI:
 
 ### Using pincher from another program
 
-`do` runs what it finds. When you want the reflex layer's answer but not its hands, use `match`: it prints the action and
+`do` acts on what you name. When you want the reflex layer's answer but not its hands, use `match`: it prints the action and
 leaves it to you. The action can then be any text your program understands.
 
 ```bash
@@ -241,7 +252,7 @@ It exits with 5 when nothing is close enough. Logs go to stderr, so stdout is al
 [superinstance-pchi-plugins](https://github.com/SuperInstance/superinstance-pchi-plugins) uses this to let pincher propose
 changes to a live show that a person then approves.
 
-Every `pincher do` is a learning event. If the intent matches, the reflex fires and confidence rises. If it doesn't, the LLM compiles a new reflex and stores it. Either way, the agent knows more afterward than it did before.
+Every `pincher do` that runs a reflex is counted and logged. Turning a novel intent into a new reflex is still your move: `pincher teach`.
 
 ---
 

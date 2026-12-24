@@ -262,7 +262,17 @@ pub fn build_sandbox(manifest: &CapabilityManifest) -> SandboxResult<SandboxConf
 
     for path in &manifest.read_paths {
         if Path::new(path).exists() {
-            bwrap_args.extend_from_slice(&["--ro-bind".to_string(), path.clone(), path.clone()]);
+            // bwrap takes a relative destination from the new root, so binding
+            // "." would hide everything mounted above, `sh` included.
+            let path = if Path::new(path).is_relative() {
+                match Path::new(path).canonicalize() {
+                    Ok(full) => full.to_string_lossy().into_owned(),
+                    Err(_) => continue,
+                }
+            } else {
+                path.clone()
+            };
+            bwrap_args.extend_from_slice(&["--ro-bind".to_string(), path.clone(), path]);
         }
     }
 
