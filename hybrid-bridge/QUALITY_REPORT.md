@@ -59,7 +59,7 @@ Confirmed across all 11 modules:
 | `name` | ✅ | `hybrid-bridge` |
 | `version` | ✅ | `0.1.0` |
 | `edition` | ✅ | `2021` |
-| `license` | ✅ | `MIT OR Apache-2.0` (via workspace) |
+| `license` | ✅ | `MIT` (via workspace) |
 | `description` | ✅ | `"Hybrid Manifold communication backbone…"` |
 | `repository` | ✅ | `https://github.com/SuperInstance/pincher` (via workspace) |
 | `homepage` | ✅ | `https://github.com/SuperInstance/pincher` (via workspace) |

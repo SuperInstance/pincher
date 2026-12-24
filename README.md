@@ -287,7 +287,7 @@ For the full design system, see [the hermit-crab aesthetic design](https://githu
 
 ## License
 
-MIT OR Apache-2.0
+MIT
 
 ---
 

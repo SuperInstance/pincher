@@ -9,7 +9,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 repository = "https://github.com/SuperInstance/pincher"
 homepage = "https://github.com/SuperInstance/pincher"
 
@@ -20,5 +20,5 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 thiserror = "1"
 chrono = { version = "0.4", features = ["serde"] }
-ternary-types = { git = "https://github.com/SuperInstance/ternary-types", rev = "fa01da449de07108b8c99594253bea47e73be956", features = ["serde"] }
-silo-core = { git = "https://github.com/SuperInstance/silo-core", rev = "44e776064ccd64cedc875dcafec194d617124902" }
+ternary-types = { version = "0.3.0", features = ["serde"] }
+silo-core = { version = "0.1.0" }

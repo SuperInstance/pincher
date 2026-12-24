@@ -2,13 +2,21 @@
 name = "pincher-cli"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors = ["SuperInstance <opensource@superinstance.ai>"]
+readme = "README.md"
+description = "The pincher command-line interface: status, teach, match and do over the pincher-core reflex engine."
+keywords = ["pincher", "cli", "agent", "reflex", "automation"]
+categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
 name = "pincher"
 path = "src/main.rs"
 
 [dependencies]
-pincher-core = { path = "../pincher-core" }
+pincher-core = { path = "../pincher-core", version = "0.1.0" }
 clap = { version = "4", features = ["derive", "env"] }
 tokio = { workspace = true }
 tracing = { workspace = true }

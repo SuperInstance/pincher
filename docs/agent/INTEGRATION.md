@@ -7,7 +7,7 @@
 | Name | PincherOS |
 | Version | 0.1.0 |
 | Purpose | Post-model operating system for AI agent reflexes. Embeds pattern→action mappings that execute at ~50ms with zero API cost. Supports migration via .nail files. |
-| License | MIT or Apache-2.0 (dual-licensed) |
+| License | MIT |
 | Repository | (source root: `pincherOS/`) |
 | Binary name | `pincher` |
 | Crate name (library) | `pincher-core` |

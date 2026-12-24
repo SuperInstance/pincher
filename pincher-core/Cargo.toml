@@ -2,6 +2,14 @@
 name = "pincher-core"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors = ["SuperInstance <opensource@superinstance.ai>"]
+readme = "README.md"
+description = "PincherOS core: the reflex engine library - intent matching, the reflex store, routing, embedding similarity, migrations and the sandbox behind pincher."
+keywords = ["pincher", "reflex", "agent", "intent", "sqlite"]
+categories = ["database", "text-processing"]
 
 [features]
 default = []
@@ -19,7 +27,7 @@ thiserror = { workspace = true }
 chrono = { workspace = true }
 rusqlite = { version = "0.31", features = ["bundled", "load_extension"] }
 sha2 = "0.10"
-ternary-types = { git = "https://github.com/SuperInstance/ternary-types", features = ["serde"] }
+ternary-types = { version = "0.3.0", features = ["serde"] }
 anyhow = "1"
 gethostname = "0.4"
 
