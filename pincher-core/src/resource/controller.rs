@@ -135,12 +135,14 @@ impl Default for PidController {
 
 /// Internal PID state for a single measurement.
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // no longer used by `tick`
 struct PidState {
     integral: f64,
     last_error: f64,
     last_update: Instant,
 }
 
+#[allow(dead_code)]
 impl PidState {
     fn new() -> Self {
         Self {
@@ -201,13 +203,18 @@ impl Default for ResourceThresholds {
 pub struct ResourceController {
     sys: System,
     thresholds: ResourceThresholds,
+    #[allow(dead_code)] // kept for `with_gains`; gains have no effect
     ram_controller: PidController,
+    #[allow(dead_code)] // kept for `with_gains`; gains have no effect
     cpu_controller: PidController,
+    #[allow(dead_code)] // kept for `with_gains`; gains have no effect
     ram_state: PidState,
+    #[allow(dead_code)] // kept for `with_gains`; gains have no effect
     cpu_state: PidState,
     current_state: ResourceState,
     smoothed_ram: f64,
     smoothed_cpu: f64,
+    observed: bool,
     tick_count: u64,
     /// Hysteresis: number of consecutive ticks before transitioning.
     hysteresis_ticks: u64,
@@ -230,6 +237,7 @@ impl ResourceController {
             current_state: ResourceState::Normal,
             smoothed_ram: 0.0,
             smoothed_cpu: 0.0,
+            observed: false,
             tick_count: 0,
             hysteresis_ticks: 3,
             state_change_counter: 0,
@@ -277,28 +285,22 @@ impl ResourceController {
 
         let cpu_pct = self.sys.global_cpu_usage() as f64;
 
-        // PID smoothing
-        let ram_error = ram_pct / 100.0; // Normalize to [0, 1]
-        let cpu_error = cpu_pct / 100.0;
+        self.observe(ram_pct, cpu_pct)
+    }
 
-        let dt_secs = 1.0; // Assume 1 second between ticks
-        let ram_output = self
-            .ram_state
-            .update(ram_error, dt_secs, &self.ram_controller);
-        let cpu_output = self
-            .cpu_state
-            .update(cpu_error, dt_secs, &self.cpu_controller);
-
-        // Convert PID output back to percentage (with smoothing)
-        // Exponential moving average
+    /// Take one measurement in percent: smooth it with an exponential moving
+    /// average and update the state from the smoothed values.
+    pub fn observe(&mut self, ram_pct: f64, cpu_pct: f64) -> ResourceState {
         let alpha = 0.3;
-        self.smoothed_ram = alpha * (ram_output * 100.0) + (1.0 - alpha) * self.smoothed_ram;
-        self.smoothed_cpu = alpha * (cpu_output * 100.0) + (1.0 - alpha) * self.smoothed_cpu;
-
-        // On first tick, initialize smoothed values
-        if self.tick_count == 1 {
-            self.smoothed_ram = ram_pct;
-            self.smoothed_cpu = cpu_pct;
+        if ram_pct.is_finite() && cpu_pct.is_finite() {
+            if !self.observed {
+                self.smoothed_ram = ram_pct;
+                self.smoothed_cpu = cpu_pct;
+                self.observed = true;
+            } else {
+                self.smoothed_ram = alpha * ram_pct + (1.0 - alpha) * self.smoothed_ram;
+                self.smoothed_cpu = alpha * cpu_pct + (1.0 - alpha) * self.smoothed_cpu;
+            }
         }
 
         debug!(

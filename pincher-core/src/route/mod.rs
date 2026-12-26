@@ -207,26 +207,19 @@ pub fn label_propagation(g: &TernaryGraph, max_iters: usize) -> Vec<usize> {
     for _iter in 0..max_iters {
         let mut changed = false;
 
-        // Shuffle nodes for randomness (batch-order is fine for determinism)
         for u in 0..n {
-            let mut scores: Vec<f64> = vec![0.0; n];
-
+            let mut scores = std::collections::BTreeMap::new();
             for &(v, w) in &g.adj[u] {
-                let weight = i8::from(w) as f64;
-                scores[labels[v]] += weight;
+                *scores.entry(labels[v]).or_insert(0i64) += i64::from(i8::from(w));
             }
-
-            // Pick the label with the highest score (break ties by smaller id)
-            let best = scores
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal));
-
-            if let Some((best_label, _)) = best {
-                if labels[u] != best_label {
-                    labels[u] = best_label;
-                    changed = true;
-                }
+            // A node moves only to a label its neighbours support.
+            let best = scores.values().copied().max().unwrap_or(0);
+            if best <= 0 || scores.get(&labels[u]) == Some(&best) {
+                continue;
+            }
+            if let Some((&label, _)) = scores.iter().find(|(_, &s)| s == best) {
+                labels[u] = label;
+                changed = true;
             }
         }
 
@@ -273,6 +266,7 @@ pub fn connected_components(g: &TernaryGraph) -> Vec<usize> {
 ///
 /// Returns a vector of cluster assignments for `k` clusters via
 /// `f64` k-means on the Laplacian eigenvector embedding.
+#[allow(clippy::needless_range_loop)]
 pub fn spectral_clustering(g: &TernaryGraph, k: usize) -> Vec<usize> {
     let n = g.node_count();
     if n == 0 || k == 0 {
@@ -282,132 +276,75 @@ pub fn spectral_clustering(g: &TernaryGraph, k: usize) -> Vec<usize> {
         return (0..n).collect();
     }
 
-    let lap = laplacian(g);
-    // Find the smallest eigenvalues via power iteration on the shifted matrix
-    // (shift = identity * max_eigenvalue_estimate to make it positive-definite)
-    let max_eig = power_iteration_max(&lap, 100);
-    let shift = max_eig * 1.1 + 1.0;
+    // Ng-Jordan-Weiss: eigenvectors of the k smallest eigenvalues of the
+    // normalized signed Laplacian, rows scaled to unit length, then k-means.
+    let mut lap = normalized_laplacian(g);
+    for i in 0..n {
+        for j in 0..i {
+            let mean = 0.5 * (lap[i][j] + lap[j][i]);
+            lap[i][j] = mean;
+            lap[j][i] = mean;
+        }
+    }
+    let (values, vectors) = symmetric_eigen(lap);
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| values[a].total_cmp(&values[b]));
 
-    // Invert spectrum: compute eigenvectors of (shift * I - L) = largest eig of
-    // (shift * I - L) correspond to smallest eig of L.
-    let shifted: Vec<Vec<f64>> = (0..n)
+    let embedding: Vec<Vec<f64>> = (0..n)
         .map(|i| {
-            (0..n)
-                .map(|j| {
-                    if i == j {
-                        shift - lap[i][j]
-                    } else {
-                        -lap[i][j]
-                    }
-                })
+            let row: Vec<f64> = order[..k].iter().map(|&e| vectors[i][e]).collect();
+            let norm = row.iter().map(|x| x * x).sum::<f64>().sqrt();
+            row.iter()
+                .map(|x| if norm > 1e-12 { x / norm } else { 0.0 })
                 .collect()
         })
         .collect();
 
-    // Get top-k eigenvectors via power iteration + deflation
-    let mut eigenvecs: Vec<Vec<f64>> = Vec::new();
-    let mut working = shifted.clone();
-
-    for _ in 0..k.min(n) {
-        let (eigvec, _) = power_iteration_eigenvec(&working, 100);
-        let norm: f64 = eigvec.iter().map(|x| x * x).sum::<f64>().sqrt();
-        let eigvec: Vec<f64> = if norm > 1e-12 {
-            eigvec.iter().map(|x| x / norm).collect()
-        } else {
-            eigvec
-        };
-        eigenvecs.push(eigvec.clone());
-
-        // Deflate
-        for i in 0..n {
-            for j in 0..n {
-                working[i][j] -= eigvec[i] * eigvec[j];
-            }
-        }
-    }
-
-    // Build embedding matrix: row i = [eigvec1[i], eigvec2[i], ...]
-    let embedding: Vec<Vec<f64>> = (0..n)
-        .map(|i| eigenvecs.iter().map(|ev| ev[i]).collect())
-        .collect();
-
-    // Simple k-means on the embedding
     kmeans(&embedding, k, 100)
 }
 
-// ── Linear Algebra Helpers ──────────────────────────────────────────
-
-/// Power iteration to estimate the largest eigenvalue.
-fn power_iteration_max(mat: &[Vec<f64>], iters: usize) -> f64 {
-    let n = mat.len();
-    if n == 0 {
-        return 0.0;
+/// Jacobi rotations on a symmetric matrix: eigenvalues and, as columns,
+/// eigenvectors.
+#[allow(clippy::needless_range_loop)]
+fn symmetric_eigen(mut a: Vec<Vec<f64>>) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let n = a.len();
+    let mut v = vec![vec![0.0; n]; n];
+    for (i, row) in v.iter_mut().enumerate() {
+        row[i] = 1.0;
     }
-    let mut v: Vec<f64> = (0..n).map(|i| (i as f64 + 1.0).sqrt()).collect();
-
-    for _ in 0..iters {
-        let mut w = vec![0.0; n];
+    for _sweep in 0..60 {
+        let mut off = 0.0;
         for i in 0..n {
-            for j in 0..n {
-                w[i] += mat[i][j] * v[j];
+            for j in 0..i {
+                off += a[i][j] * a[i][j];
             }
         }
-        let norm: f64 = w.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if norm > 1e-12 {
-            for x in &mut w {
-                *x /= norm;
+        if off < 1e-20 {
+            break;
+        }
+        for p in 0..n {
+            for q in p + 1..n {
+                if a[p][q].abs() < 1e-15 {
+                    continue;
+                }
+                let theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
+                let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
+                let c = 1.0 / (t * t + 1.0).sqrt();
+                let s = t * c;
+                for row in a.iter_mut().chain(v.iter_mut()) {
+                    let (x, y) = (row[p], row[q]);
+                    row[p] = c * x - s * y;
+                    row[q] = s * x + c * y;
+                }
+                for j in 0..n {
+                    let (x, y) = (a[p][j], a[q][j]);
+                    a[p][j] = c * x - s * y;
+                    a[q][j] = s * x + c * y;
+                }
             }
         }
-        v = w;
     }
-
-    // Rayleigh quotient
-    let mut top = 0.0;
-    let mut bottom = 0.0;
-    for i in 0..n {
-        for j in 0..n {
-            top += v[i] * mat[i][j] * v[j];
-        }
-        bottom += v[i] * v[i];
-    }
-    top / bottom.abs().max(1e-12)
-}
-
-/// Power iteration to get dominant eigenvector and eigenvalue.
-fn power_iteration_eigenvec(mat: &[Vec<f64>], iters: usize) -> (Vec<f64>, f64) {
-    let n = mat.len();
-    if n == 0 {
-        return (vec![], 0.0);
-    }
-    let mut v: Vec<f64> = (0..n).map(|i| (i as f64 + 1.0).sqrt()).collect();
-
-    for _ in 0..iters {
-        let mut w = vec![0.0; n];
-        for i in 0..n {
-            for j in 0..n {
-                w[i] += mat[i][j] * v[j];
-            }
-        }
-        let norm: f64 = w.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if norm > 1e-12 {
-            for x in &mut w {
-                *x /= norm;
-            }
-        }
-        v = w;
-    }
-
-    // Rayleigh quotient
-    let mut eigval = 0.0;
-    for i in 0..n {
-        for j in 0..n {
-            eigval += v[i] * mat[i][j] * v[j];
-        }
-    }
-    let norm_sq: f64 = v.iter().map(|x| x * x).sum();
-    eigval /= norm_sq.abs().max(1e-12);
-
-    (v, eigval)
+    ((0..n).map(|i| a[i][i]).collect(), v)
 }
 
 /// Simple k-means clustering.
@@ -421,8 +358,25 @@ fn kmeans(data: &[Vec<f64>], k: usize, max_iters: usize) -> Vec<usize> {
     }
 
     // Initialise centroids: use first k data points
-    let mut centroids: Vec<Vec<f64>> = data.iter().take(k).cloned().collect();
-    let mut assignments = vec![0usize; n];
+    // Farthest-point start: the first point, then each time the point furthest
+    // from every centroid chosen so far.
+    let dist2 = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f64>();
+    let mut centroids: Vec<Vec<f64>> = vec![data[0].clone()];
+    while centroids.len() < k {
+        let gap = |p: &[f64]| {
+            centroids
+                .iter()
+                .map(|c| dist2(p, c))
+                .fold(f64::INFINITY, f64::min)
+        };
+        let next = data
+            .iter()
+            .max_by(|a, b| gap(a).total_cmp(&gap(b)))
+            .unwrap_or(&data[0])
+            .clone();
+        centroids.push(next);
+    }
+    let mut assignments = vec![usize::MAX; n];
 
     for _ in 0..max_iters {
         // Assign each point to nearest centroid
@@ -496,11 +450,14 @@ pub fn laplacian(g: &TernaryGraph) -> Vec<Vec<f64>> {
 pub fn normalized_laplacian(g: &TernaryGraph) -> Vec<Vec<f64>> {
     let n = g.node_count();
     let lap = laplacian(g);
-    let deg: Vec<f64> = (0..n)
-        .map(|i| {
-            (0..n)
-                .map(|j| lap[i][j] * if i == j { 1.0 } else { -1.0 })
-                .sum::<f64>()
+    let deg: Vec<f64> = g
+        .adj
+        .iter()
+        .map(|edges| {
+            edges
+                .iter()
+                .map(|&(_, w)| f64::from(i8::from(w).abs()))
+                .sum()
         })
         .collect();
 
@@ -550,67 +507,52 @@ pub fn degree_matrix(g: &TernaryGraph) -> Vec<Vec<f64>> {
     d
 }
 
-/// Signed modularity score for a given community assignment.
+/// Signed modularity of a partition (Gomez, Jensen and Arenas, 2009):
+/// `Q = (W+ Q+ - W- Q-) / (W+ + W-)`, where `Q+` and `Q-` are the usual
+/// Newman modularity of the positive and of the negative edges and `W` is
+/// their total weight. It is 0 for a graph without edges and NaN if
+/// `communities` does not name every node.
 pub fn modularity(g: &TernaryGraph, communities: &[usize]) -> f64 {
-    let n = g.node_count();
-    let mut total_pos_weight = 0.0;
-    let mut total_neg_weight = 0.0;
-
-    for neighbors in &g.adj {
-        for &(_, w) in neighbors {
-            let weight = i8::from(w) as f64;
-            if weight > 0.0 {
-                total_pos_weight += weight;
-            } else if weight < 0.0 {
-                total_neg_weight += weight.abs();
+    use std::collections::BTreeMap;
+    if communities.len() != g.node_count() {
+        return f64::NAN;
+    }
+    let mut weighted = 0.0;
+    let mut total = 0.0;
+    for sign in [1i8, -1] {
+        let mut m2 = 0.0;
+        let mut inside = 0.0;
+        let mut out: BTreeMap<usize, f64> = BTreeMap::new();
+        let mut into: BTreeMap<usize, f64> = BTreeMap::new();
+        for (u, edges) in g.adj.iter().enumerate() {
+            for &(v, w) in edges {
+                if i8::from(w) != sign {
+                    continue;
+                }
+                m2 += 1.0;
+                *out.entry(communities[u]).or_default() += 1.0;
+                *into.entry(communities[v]).or_default() += 1.0;
+                if communities[u] == communities[v] {
+                    inside += 1.0;
+                }
             }
         }
-    }
-
-    if total_pos_weight == 0.0 && total_neg_weight == 0.0 {
-        return 0.0;
-    }
-
-    let m_plus = total_pos_weight / 2.0;
-    let m_minus = total_neg_weight / 2.0;
-    let m = m_plus + m_minus;
-
-    let mut q = 0.0;
-    for u in 0..n {
-        let deg_pos: f64 = g.adj[u]
-            .iter()
-            .filter(|&&(_, w)| w == ternary_types::Ternary::Positive)
-            .map(|_| 1.0)
-            .sum();
-        let deg_neg: f64 = g.adj[u]
-            .iter()
-            .filter(|&&(_, w)| w == ternary_types::Ternary::Negative)
-            .map(|_| 1.0)
-            .sum();
-
-        for &(v, w) in &g.adj[u] {
-            if communities[u] == communities[v] {
-                let a_uv = i8::from(w) as f64;
-                let expected_plus = if m_plus > 0.0 {
-                    (deg_pos / (2.0 * m_plus)) * deg_pos
-                } else {
-                    0.0
-                };
-                let expected_minus = if m_minus > 0.0 {
-                    (deg_neg / (2.0 * m_minus)) * deg_neg
-                } else {
-                    0.0
-                };
-                let expected = expected_plus - expected_minus;
-                q += a_uv - expected;
-            }
+        if m2 == 0.0 {
+            continue;
         }
+        let expected: f64 = out
+            .iter()
+            .map(|(c, k)| k * into.get(c).copied().unwrap_or(0.0))
+            .sum::<f64>()
+            / m2;
+        // W * Q for this sign is `inside - expected`.
+        weighted += f64::from(sign) * (inside - expected);
+        total += m2;
     }
-
-    if m > 0.0 {
-        q / (2.0 * m)
-    } else {
+    if total == 0.0 {
         0.0
+    } else {
+        weighted / total
     }
 }
 

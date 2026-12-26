@@ -103,7 +103,9 @@ The pinch flows through the shell:
 1. **Trigger** — the raw input from the agent
 2. **Embed** — converted to a 384-dimensional vector
 3. **Match** — compared against every known reflex
-4. **Act** — if you asked in the taught words, the action runs. Shell actions run under bubblewrap when it is installed, and *without a sandbox* (only a stripped environment) when it is not. Built-in and SQL actions run inside pincher itself
+4. **Act** — if you asked in the taught words, the action runs. Shell actions run only inside bubblewrap. If the sandbox cannot be set up, nothing runs and you get an error; `--run-without-sandbox` overrides that and gives the command all your rights. Built-in and SQL actions run inside pincher itself, outside any sandbox, with the rights of your user. Built-ins take their argument from your words (`pincher do "file.read /etc/hosts"`). An action that came from a bundle is shown first and needs `--yes`.
+
+The veto list is a word check on the text of a command. It catches slips; it is **not a security boundary**. Only teach, and only run, actions you trust.
 5. **Learn** — success strengthens the reflex; failure degrades it. (The library's `execute` raises the score; `pincher do` counts and logs the use but does not change it yet)
 
 (The pinch is how to picture a reflex. There is no `Pinch` type in the code.)
@@ -132,7 +134,7 @@ pincher-core/src/
 ├── rpc/          # JSON-RPC server for programmatic control
 ├── resource/     # PID controller with budgets
 ├── capability/   # Signed tokens and manifests
-├── security/     # Veto engine, landlock rules
+├── security/     # Veto word list, bwrap sandbox
 ├── route/        # Spectral clustering, label propagation, room graphs
 ├── immunology/   # Pattern-based immune system
 ├── shell/        # Hardware fingerprinting
@@ -148,7 +150,7 @@ That is the design. Today: `do` runs a reflex only if you asked in its own words
 | Flag | What It Unlocks |
 |------|----------------|
 | `onnx` | Real ONNX Runtime embeddings (all-MiniLM-L6-v2) |
-| `landlock` | Linux Landlock sandboxing (kernel 5.13+) |
+| `landlock` | Reserved; Landlock sandboxing is not implemented |
 | `wasmtime` | WASM guest module execution |
 
 Without any features, pincher uses hash-based embedding fallback. It works. It's just less semantically aware — it'll match exact intents perfectly and similar intents less well, and it cannot tell a request from its opposite (see the table above).
@@ -227,13 +229,13 @@ The CLI:
 | `pincher match --input "..."` | Look up the reflex for an intent **without running it** (`--json` for programs) |
 | `pincher do "..."` | Run the reflex you name in its taught words. A near match is shown, not run (exit 6) |
 | `pincher reflexes` | List all stored reflexes with confidence scores |
-| `pincher compile` | Placeholder for workspace → WASM reflex: prints progress, compiles nothing yet |
-| `pincher mature` | Placeholder for adversarial fuzzing: adds no vectors yet |
+| `pincher compile` | Not supported: returns an error |
+| `pincher mature` | Not supported: returns an error |
 | `pincher bench` | Embedding latency benchmark |
 | `pincher shell-info` | Hardware fingerprint of the current machine |
 | `pincher pack` | Bundle agent state → portable `.nail` file |
 | `pincher unpack` | Load a `.nail` bundle onto this machine |
-| `pincher run` | Execute a bundle against user input |
+| `pincher run` | Show a bundle's action, and run it with `--yes` |
 | `pincher publish` | Publish bundle to the reflex registry |
 | `pincher gastrolith` | Checkpoint migration management |
 
@@ -284,6 +286,13 @@ The shell card pattern — brass-bordered cards with gear-pattern backgrounds, b
 For the full design system, see [the hermit-crab aesthetic design](https://github.com/SuperInstance/hermit-crab-aesthetic-design).
 
 ---
+
+## Version history
+
+| Version | Released | What changed |
+|---|---|---|
+| 0.2.0 | see crates.io | No shell action without a sandbox unless you say so; bundle actions need `--yes`; built-ins take arguments; `compile` and `mature` return errors. See [CHANGELOG.md](CHANGELOG.md). |
+| 0.1.0 | see crates.io | First release. |
 
 ## License
 

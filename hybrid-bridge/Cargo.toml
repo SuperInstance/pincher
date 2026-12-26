@@ -10,7 +10,7 @@ readme = "README.md"
 authors = ["SuperInstance <opensource@superinstance.ai>"]
 
 [dependencies]
-pincher-core = { path = "../pincher-core", version = "0.1.0" }
+pincher-core = { path = "../pincher-core", version = "0.2.0" }
 ternary-types = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }
 ndarray = { version = "0.16", features = ["serde"] }
