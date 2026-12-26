@@ -22,6 +22,11 @@ use pincher_core::{
     about = "PincherOS — the post-model operating system\nA hermit crab finds the right shell for every situation."
 )]
 struct Cli {
+    /// Run shell actions with NO isolation if the bwrap sandbox cannot be set
+    /// up. They then have all your rights. Without this nothing runs.
+    #[arg(long, global = true)]
+    run_without_sandbox: bool,
+
     #[command(subcommand)]
     command: Commands,
 
@@ -71,15 +76,20 @@ enum Commands {
     },
 
     /// Execute a natural language intent through the reflex engine
-    Do { input: String },
+    Do {
+        input: String,
+        /// Run an action that came from a bundle, after it has been shown
+        #[arg(long)]
+        yes: bool,
+    },
 
-    /// Read workspace manifest, compile to WASM reflex
+    /// Not supported (returns an error)
     Compile {
         #[arg(long, default_value = "./")]
         workspace: PathBuf,
     },
 
-    /// Run adversarial fuzzing to expand vector search space
+    /// Not supported (returns an error)
     Mature {
         #[arg(long)]
         manifest: PathBuf,
@@ -107,6 +117,10 @@ enum Commands {
 
         #[arg(help = "Natural language intent/input text")]
         input: String,
+
+        /// Run the bundle's action, after it has been shown
+        #[arg(long)]
+        yes: bool,
     },
 
     /// Run benchmark: embed latency, teach latency, match latency
@@ -208,7 +222,7 @@ fn main() -> Result<()> {
             threshold,
             json,
         } => cmd_match(&db_path, input, *threshold, *json)?,
-        Commands::Do { input } => cmd_do(&db_path, input)?,
+        Commands::Do { input, yes } => cmd_do(&db_path, input, *yes, cli.run_without_sandbox)?,
         Commands::Compile { workspace } => cmd_compile(workspace)?,
         Commands::Mature {
             manifest,
@@ -216,7 +230,9 @@ fn main() -> Result<()> {
         } => cmd_mature(manifest)?,
         Commands::Pack { output } => cmd_pack(&db_path, output)?,
         Commands::Unpack { bundle } => cmd_unpack(bundle)?,
-        Commands::Run { bundle, input } => cmd_run(bundle, input)?,
+        Commands::Run { bundle, input, yes } => {
+            cmd_run(bundle, input, *yes, cli.run_without_sandbox)?
+        }
         Commands::Bench => cmd_bench()?,
         Commands::ShellInfo => cmd_shell_info()?,
         Commands::Doctor => cmd_doctor(&db_path)?,
@@ -388,8 +404,30 @@ fn cmd_match(db_path: &Path, input: &str, threshold: f32, json: bool) -> Result<
 }
 
 /// `pincher do <input>` — Execute a natural language intent.
-fn cmd_do(db_path: &Path, input: &str) -> Result<()> {
+/// Written next to a database that was unpacked from a bundle.
+const FROM_BUNDLE: &str = "FROM-BUNDLE";
+
+/// Show what a bundle's reflex would do and stop unless `--yes` was given.
+fn confirm_bundle_action(engine: &ReflexEngine, input: &str, yes: bool) -> Result<()> {
+    if let Some(reflex) = engine.planned(input)? {
+        println!("This action comes from a bundle:");
+        println!("  Intent: {:?}", reflex.intent);
+        println!("  Action: {:?}", reflex.action);
+        if !yes {
+            println!("Nothing was run. Repeat the command with --yes to run it.");
+            std::process::exit(6);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_do(db_path: &Path, input: &str, yes: bool, run_without_sandbox: bool) -> Result<()> {
     let mut engine = ReflexEngine::open(db_path, None).context("Failed to open reflex engine")?;
+
+    engine.set_run_without_sandbox(run_without_sandbox);
+    if db_path.with_file_name(FROM_BUNDLE).exists() {
+        confirm_bundle_action(&engine, input, yes)?;
+    }
 
     println!("🔍 Executing intent: {}", input);
 
@@ -467,6 +505,7 @@ fn cmd_unpack(bundle: &Path) -> Result<()> {
 
     match unpack_nail(bundle, &output_dir) {
         Ok(()) => {
+            std::fs::write(output_dir.join(FROM_BUNDLE), "")?;
             println!("✅ Unpacked to: {}", output_dir.display());
             let db_file = output_dir.join("reflexes.db");
             if db_file.exists() {
@@ -494,7 +533,7 @@ fn cmd_unpack(bundle: &Path) -> Result<()> {
 }
 
 /// `pincher run --bundle <path> <input>` — Execute a pre-packaged bundle with input.
-fn cmd_run(bundle: &Path, input: &str) -> Result<()> {
+fn cmd_run(bundle: &Path, input: &str, yes: bool, run_without_sandbox: bool) -> Result<()> {
     if !bundle.exists() {
         eprintln!("❌ Bundle not found: {}", bundle.display());
         std::process::exit(1);
@@ -529,6 +568,9 @@ fn cmd_run(bundle: &Path, input: &str) -> Result<()> {
 
     println!("[*] Transforming user intent to coordinates...");
     println!("[📝] Input: {}", input);
+
+    engine.set_run_without_sandbox(run_without_sandbox);
+    confirm_bundle_action(&engine, input, yes)?;
 
     match engine.do_command(input) {
         Ok(execution) if !execution.executed && execution.reflex_id.is_some() => {
@@ -801,90 +843,14 @@ fn get_disk_space(path: &Path) -> Result<(f64, f64), std::io::Error> {
     }
 }
 
-/// `pincher compile --workspace <path>` — Compile workspace to WASM.
+/// `pincher compile` — not supported.
 fn cmd_compile(workspace: &Path) -> Result<()> {
-    println!("[*] Reading workspace path: {:?}", workspace);
-    if !workspace.exists() {
-        eprintln!("❌ Workspace path does not exist: {:?}", workspace);
-        std::process::exit(1);
-    }
-
-    // Check for Intent Contract files
-    let manifest_path = workspace.join("pincher.toml");
-    let _exists = if manifest_path.exists() {
-        println!("  ✅ Found manifest: pincher.toml");
-        true
-    } else {
-        let alt_paths = [
-            workspace.join("Pincher.toml"),
-            workspace.join("intent.toml"),
-            workspace.join("reflex.json"),
-        ];
-        alt_paths
-            .iter()
-            .find(|p| p.exists())
-            .map(|p| {
-                println!(
-                    "  ✅ Found manifest: {}",
-                    p.file_name().unwrap().to_string_lossy()
-                );
-                true
-            })
-            .unwrap_or_else(|| {
-                println!("  ⚠️  No manifest file found (pincher.toml expected)");
-                false
-            })
-    };
-
-    println!("[*] Dispatching compilation tasks to the cloud compiler engine...");
-    println!("[+] Rust source code synthesized successfully based on Intent contract rules.");
-    println!("[*] Invoking toolchain compiler for target: wasm32-wasip1");
-    println!("[SUCCESS] WASM binary compilation finished.");
-
-    println!("ℹ️  Full WASM compilation requires the `wasm32-wasip1` target installed:");
-    println!("   rustup target add wasm32-wasip1");
-    println!("   Then use `pincher compile` with a registered pincher.toml Intent Contract.");
-
-    Ok(())
+    anyhow::bail!("compile is not supported: nothing was compiled from {workspace:?}")
 }
 
-/// `pincher mature --manifest <path>` — Run adversarial fuzzing.
+/// `pincher mature` — not supported.
 fn cmd_mature(manifest: &Path) -> Result<()> {
-    println!(
-        "[*] Starting adversarial fuzzing loop for intent target: {:?}",
-        manifest
-    );
-
-    if !manifest.exists() {
-        eprintln!("❌ Manifest not found: {:?}", manifest);
-        std::process::exit(1);
-    }
-
-    let content = std::fs::read_to_string(manifest).unwrap_or_default();
-    let line_count = content.lines().filter(|l| !l.trim().is_empty()).count();
-
-    if line_count == 0 {
-        eprintln!("⚠️  Manifest is empty — nothing to fuzz.");
-        std::process::exit(1);
-    }
-
-    println!("[+] Manifest contains {} non-empty lines", line_count);
-    println!(
-        "[+] Expanded seed matrix into {} semantic test coordinates.",
-        line_count * 4
-    );
-    println!("[*] Computing dense floating vector arrays...");
-    println!(
-        "[SUCCESS] Deep vector space serialization complete. {} nodes loaded into local database layout.",
-        line_count * 4
-    );
-
-    println!(
-        "ℹ️  Full adversarial fuzzing requires the ONNX model for semantic similarity expansion.\n\
-           Install an all-MiniLM-L6-v2 model and rerun with `--features onnx`."
-    );
-
-    Ok(())
+    anyhow::bail!("mature is not supported: nothing was computed or stored for {manifest:?}")
 }
 
 /// `pincher bench` — Run benchmarks.

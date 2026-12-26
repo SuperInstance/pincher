@@ -6,9 +6,13 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 use thiserror::Error;
-use tracing::{debug, info, instrument, warn};
+use tracing::{info, instrument, warn};
 
 /// Sandbox errors.
 #[derive(Debug, Error)]
@@ -243,13 +247,13 @@ pub fn build_sandbox(manifest: &CapabilityManifest) -> SandboxResult<SandboxConf
         "--ro-bind".to_string(),
         "/lib".to_string(),
         "/lib".to_string(),
-        "--ro-bind".to_string(),
+        "--ro-bind-try".to_string(),
         "/lib64".to_string(),
         "/lib64".to_string(),
         "--ro-bind".to_string(),
         "/bin".to_string(),
         "/bin".to_string(),
-        "--ro-bind".to_string(),
+        "--ro-bind-try".to_string(),
         "/sbin".to_string(),
         "/sbin".to_string(),
         "--dev".to_string(),
@@ -284,11 +288,13 @@ pub fn build_sandbox(manifest: &CapabilityManifest) -> SandboxResult<SandboxConf
         }
     }
 
+    bwrap_args.extend_from_slice(&["--unshare-all".to_string(), "--die-with-parent".to_string()]);
+    // Must follow --unshare-all, which would otherwise take the network away again.
     if manifest.has_capability(&Capability::Network) {
         bwrap_args.push("--share-net".to_string());
     }
-
-    bwrap_args.extend_from_slice(&["--unshare-all".to_string(), "--die-with-parent".to_string()]);
+    // The command must not see the caller's environment (tokens, keys).
+    bwrap_args.push("--clearenv".to_string());
 
     let mut landlock_rules = Vec::new();
 
@@ -307,23 +313,10 @@ pub fn build_sandbox(manifest: &CapabilityManifest) -> SandboxResult<SandboxConf
     }
 
     let use_bwrap = which_bwrap().is_some();
-    let use_landlock = cfg!(feature = "landlock");
+    // Landlock is not implemented: it never counts as a sandbox.
+    let use_landlock = false;
     if !use_bwrap {
-        if use_landlock {
-            warn!("bwrap not found — falling back to landlock-only mode");
-        } else {
-            // The previous message here claimed a landlock fallback that is not
-            // configured: `landlock` is opt-in and `default = []`, so a build without
-            // it has NO sandbox mechanism at all. A log line promising landlock-only
-            // mode is worse than silence, because it tells a reader the process is
-            // contained when it is not.
-            warn!(
-                "bwrap not found AND the `landlock` feature is not compiled in \
-                 (default = []) — this SandboxConfig has NO active mechanism. \
-                 Rebuild with --features landlock, or install bubblewrap. \
-                 Do not treat this config as a sandbox."
-            );
-        }
+        warn!("bwrap not found: this SandboxConfig has no active mechanism");
     }
 
     let config = SandboxConfig {
@@ -362,139 +355,116 @@ pub fn execute_sandboxed(
     }
 }
 
+fn bwrap_command(cmd: &str, config: &SandboxConfig) -> SandboxResult<Command> {
+    let bwrap_path = which_bwrap()
+        .ok_or_else(|| SandboxError::BwrapNotFound("bwrap binary not found in PATH".to_string()))?;
+    let mut command = Command::new(bwrap_path);
+    command.args(config.bwrap_args.iter().skip(1));
+    for (key, value) in &config.env_vars {
+        command.args(["--setenv", key, value]);
+    }
+    command.args(["--", "sh", "-c", cmd]);
+    Ok(command)
+}
+
 fn execute_with_bwrap(
     cmd: &str,
     config: &SandboxConfig,
 ) -> SandboxResult<std::process::ExitStatus> {
-    let mut args = config.bwrap_args.clone();
-
-    for (key, value) in &config.env_vars {
-        args.extend_from_slice(&["--setenv".to_string(), key.clone(), value.clone()]);
-    }
-
-    args.push("--".to_string());
-    args.push("sh".to_string());
-    args.push("-c".to_string());
-    args.push(cmd.to_string());
-
-    debug!(args = ?args, "Executing bwrap command");
-
-    let bwrap_path = which_bwrap()
-        .ok_or_else(|| SandboxError::BwrapNotFound("bwrap binary not found in PATH".to_string()))?;
-
-    let status = std::process::Command::new(bwrap_path)
-        .args(&args[1..])
+    let status = bwrap_command(cmd, config)?
         .status()
         .map_err(|e| SandboxError::Execution(format!("Failed to execute bwrap: {}", e)))?;
-
     info!(exit_code = status.code(), "Sandboxed command completed");
     Ok(status)
 }
 
-fn execute_with_landlock(
-    cmd: &str,
-    _config: &SandboxConfig,
-) -> SandboxResult<std::process::ExitStatus> {
-    debug!(cmd = cmd, "Executing with landlock restrictions");
-
-    #[cfg(feature = "landlock")]
-    {
-        let landlock_result = apply_landlock_rules(&_config.landlock_rules);
-        match landlock_result {
-            Ok(()) => {
-                debug!("Landlock rules applied successfully");
-            }
-            Err(e) => {
-                // SECURITY: Fail closed — if landlock fails, do NOT execute
-                return Err(SandboxError::Landlock(format!(
-                    "Failed to apply landlock rules — refusing to execute unsandboxed: {}",
-                    e
-                )));
-            }
-        }
-    }
-
-    #[cfg(not(feature = "landlock"))]
-    {
-        // SECURITY: Without landlock, we can't sandbox at all — refuse to execute
-        return Err(SandboxError::Execution(
-            "No sandboxing mechanism available (landlock feature not enabled). Refusing to execute.".into()
-        ));
-    }
-
-    // Unreachable without a sandboxing mechanism; the error above is returned.
-    // This block is kept as a template for future sandbox backends.
-    #[allow(unreachable_code)]
-    {
-        let _ = cmd; // suppress unused variable warning
-        unreachable!()
-    }
+/// Run `cmd` under bwrap and return what it printed. Output is capped at
+/// [`OUTPUT_LIMIT`] bytes per stream and the command is killed after
+/// `config.timeout_secs`. Without bwrap this is an error and nothing runs.
+pub fn execute_sandboxed_output(cmd: &str, config: &SandboxConfig) -> SandboxResult<BoundedOutput> {
+    Ok(run_bounded(
+        bwrap_command(cmd, config)?,
+        Duration::from_secs(config.timeout_secs),
+    )?)
 }
 
-#[cfg(feature = "landlock")]
-fn apply_landlock_rules(rules: &[LandlockRule]) -> SandboxResult<()> {
-    use landlock::{
-        Access, AccessFs, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreated,
-        RulesetCreatedAttr, RulesetStatus, ABI,
+/// Most bytes kept from each output stream of a command.
+pub const OUTPUT_LIMIT: usize = 64 * 1024;
+
+/// What a command printed, cut off at [`OUTPUT_LIMIT`] bytes per stream.
+#[derive(Debug)]
+pub struct BoundedOutput {
+    pub status: std::process::ExitStatus,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+fn capture(mut from: impl Read + Send + 'static) -> mpsc::Receiver<String> {
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut cut = false;
+        let mut chunk = [0u8; 8192];
+        while let Ok(n @ 1..) = from.read(&mut chunk) {
+            let room = n.min(OUTPUT_LIMIT - kept.len());
+            kept.extend_from_slice(&chunk[..room]);
+            cut |= room < n;
+        }
+        let mut text = String::from_utf8_lossy(&kept).into_owned();
+        if cut {
+            text.push_str("\n[output truncated]");
+        }
+        let _ = send.send(text);
+    });
+    receive
+}
+
+/// Run a command with a time limit and bounded output.
+pub(crate) fn run_bounded(
+    mut command: Command,
+    timeout: Duration,
+) -> std::io::Result<BoundedOutput> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().map(capture);
+    let stderr = child.stderr.take().map(capture);
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("command did not finish within {} s", timeout.as_secs()),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
     };
+    // A background child may keep a pipe open; do not wait for it for ever.
+    let collect = |pipe: Option<mpsc::Receiver<String>>| {
+        pipe.and_then(|p| p.recv_timeout(Duration::from_secs(1)).ok())
+            .unwrap_or_else(|| "[output not collected]".to_string())
+    };
+    Ok(BoundedOutput {
+        status,
+        stdout: collect(stdout),
+        stderr: collect(stderr),
+    })
+}
 
-    // #fix: from_all() takes ABI enum via Access trait; use V7 for latest features.
-    let access_fs = <AccessFs as Access>::from_all(ABI::V7);
-    // #fix: Chain is Ruleset::new() -> handle_access -> create() -> RulesetCreated -> add_rule -> restrict_self
-    let mut ruleset_created = Ruleset::new()
-        .handle_access(access_fs)
-        .map_err(|e| SandboxError::Landlock(format!("Failed to handle access: {}", e)))?;
-
-    // #fix: create RulesetCreated before adding rules
-    let mut ruleset_created = ruleset_created
-        .create()
-        .map_err(|e| SandboxError::Landlock(format!("Failed to create ruleset: {}", e)))?;
-
-    for rule in rules {
-        let path = PathBuf::from(&rule.path);
-        if path.exists() {
-            let access = match rule.access.as_str() {
-                "read" => AccessFs::from_read(ABI::V7),
-                "write" => AccessFs::from_write(ABI::V7),
-                "readwrite" => <AccessFs as Access>::from_all(ABI::V7),
-                // #fix: from_execute() does not exist; use from_read and mask Execute bit
-                "execute" => {
-                    let mut flags = AccessFs::from_read(ABI::V7);
-                    flags |= AccessFs::Execute;
-                    flags
-                }
-                _ => AccessFs::from_read(ABI::V7),
-            };
-
-            // #fix: PathBeneath::new() requires PathFd wrapper for parent directory fd
-            if let Ok(pfd) = PathFd::new(&path) {
-                // #fix: add_rule is on RulesetCreated via RulesetCreatedAttr
-                ruleset_created = ruleset_created
-                    .add_rule(PathBeneath::new(pfd, access))
-                    .map_err(|e| SandboxError::Landlock(format!("Failed to add rule: {}", e)))?;
-            }
-        }
-    }
-
-    // #fix: restrict_self is on RulesetCreated, not Ruleset
-    let status = ruleset_created
-        .restrict_self()
-        .map_err(|e| SandboxError::Landlock(format!("Failed to restrict self: {}", e)))?;
-
-    match status.ruleset {
-        RulesetStatus::FullyEnforced => {
-            info!("Landlock fully enforced");
-        }
-        RulesetStatus::PartiallyEnforced => {
-            warn!("Landlock partially enforced");
-        }
-        RulesetStatus::NotEnforced => {
-            warn!("Landlock not enforced");
-        }
-        _ => {}
-    }
-
-    Ok(())
+fn execute_with_landlock(
+    _cmd: &str,
+    _config: &SandboxConfig,
+) -> SandboxResult<std::process::ExitStatus> {
+    Err(SandboxError::Execution(
+        "No sandboxing mechanism available (bwrap not found). Refusing to execute.".into(),
+    ))
 }
 
 fn which_bwrap() -> Option<PathBuf> {

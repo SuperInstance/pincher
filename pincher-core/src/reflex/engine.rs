@@ -147,23 +147,82 @@ fn held(reflex: &ReflexRow, similarity: f32, match_type: MatchType, start: Insta
 }
 
 /// Built-in reflex dispatch table.
+/// The argument of a built-in: what follows its name in the input, or in the
+/// action if the input has none.
+fn builtin_argument<'a>(intent: &str, action: &'a str, input: &'a str) -> &'a str {
+    let after = |text: &'a str| {
+        text.trim()
+            .strip_prefix(intent)
+            .filter(|rest| rest.is_empty() || rest.starts_with(' '))
+            .map(str::trim)
+    };
+    match after(input) {
+        Some(rest) if !rest.is_empty() => rest,
+        Some(_) => after(action).filter(|a| !a.starts_with("{{")).unwrap_or(""),
+        // `execute` may be given the bare argument.
+        None => input.trim(),
+    }
+}
+
+fn required<'a>(argument: &'a str, usage: &str) -> EngineResult<&'a str> {
+    // A leading '-' would be read as an option by the program that gets it.
+    if argument.is_empty() || argument.starts_with('-') {
+        Err(EngineError::Execution(format!("usage: {usage}")))
+    } else {
+        Ok(argument)
+    }
+}
+
 fn dispatch_builtin(intent: &str, action: &str, input: &str) -> EngineResult<String> {
+    let argument = builtin_argument(intent, action, input);
     match intent {
         "system.info" => builtin_system_info(),
-        "file.read" => builtin_file_read(action, input),
-        "file.write" => builtin_file_write(action, input),
+        "file.read" => builtin_file_read(required(argument, "file.read <path>")?),
+        "file.write" => builtin_file_write(required(argument, "file.write <path> <text>")?),
         "process.list" => builtin_process_list(),
-        "process.kill" => builtin_process_kill(action, input),
-        "network.ping" => builtin_network_ping(action, input),
-        "git.status" => builtin_git_status(action, input),
-        "git.diff" => builtin_git_diff(action, input),
+        "process.kill" => builtin_process_kill(required(argument, "process.kill <pid>")?),
+        "network.ping" => builtin_network_ping(required(argument, "network.ping <host>")?),
+        "git.status" => builtin_git(argument, &["status", "--porcelain"]),
+        "git.diff" => {
+            let revision = if argument.is_empty() {
+                "HEAD"
+            } else {
+                required(argument, "git.diff [revision]")?
+            };
+            builtin_git(
+                "",
+                &["diff", "--no-ext-diff", "--no-textconv", revision, "--"],
+            )
+        }
         "docker.ps" => builtin_docker_ps(),
-        "env.get" => builtin_env_get(action, input),
+        "env.get" => builtin_env_get(required(argument, "env.get <name>")?),
         _ => Err(EngineError::Execution(format!(
             "Unknown built-in reflex: {}",
             intent
         ))),
     }
+}
+
+/// Run a command directly: no shell, a near-empty environment, in /tmp.
+fn run_unsandboxed(command: &str) -> EngineResult<crate::security::sandbox::BoundedOutput> {
+    let mut parts = command.split_whitespace();
+    let binary = parts.next().unwrap_or_default();
+    let mut process = std::process::Command::new(binary);
+    process
+        .args(parts)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", "/tmp")
+        .current_dir("/tmp");
+    run_program(process, binary)
+}
+
+fn run_program(
+    command: std::process::Command,
+    name: &str,
+) -> EngineResult<crate::security::sandbox::BoundedOutput> {
+    crate::security::sandbox::run_bounded(command, std::time::Duration::from_secs(30))
+        .map_err(|e| EngineError::Execution(format!("Failed to run '{name}': {e}")))
 }
 
 /// The main reflex engine.
@@ -174,6 +233,7 @@ pub struct ReflexEngine {
     last_checkpoint_epoch: Arc<AtomicU64>,
     /// Approximate count of write operations since the last WAL checkpoint.
     ops_since_checkpoint: Arc<AtomicU64>,
+    run_without_sandbox: bool,
 }
 
 impl ReflexEngine {
@@ -188,6 +248,40 @@ impl ReflexEngine {
             embedder,
             last_checkpoint_epoch: Arc::new(AtomicU64::new(now)),
             ops_since_checkpoint: Arc::new(AtomicU64::new(0)),
+            run_without_sandbox: false,
+        }
+    }
+
+    /// Allow shell actions to run with no isolation when the sandbox cannot be
+    /// set up. They then have all the rights of this process. Off by default:
+    /// without a sandbox a shell action is an error and nothing runs.
+    pub fn set_run_without_sandbox(&mut self, allow: bool) {
+        self.run_without_sandbox = allow;
+    }
+
+    /// The reflex that [`do_command`](Self::do_command) would run for `input`,
+    /// if any, so that it can be shown first. Nothing is executed.
+    pub fn planned(&self, input: &str) -> EngineResult<Option<Reflex>> {
+        if let Some(row) = self.builtin_with_argument(input)? {
+            return Ok(Some(row.into()));
+        }
+        Ok(match match_reflex(&self.conn, &self.embedder, input)? {
+            MatchResult::Exact { reflex, .. } | MatchResult::Similar { reflex, .. }
+                if asked_for(&reflex.intent, input) =>
+            {
+                Some(reflex.into())
+            }
+            _ => None,
+        })
+    }
+
+    /// A taught built-in named by the first word of `input`.
+    fn builtin_with_argument(&self, input: &str) -> EngineResult<Option<ReflexRow>> {
+        match input.split_once(' ') {
+            Some((head, _)) if is_builtin_intent(head) => {
+                Ok(schema::get_reflex_by_intent(&self.conn, head)?)
+            }
+            _ => Ok(None),
         }
     }
 
@@ -272,6 +366,9 @@ impl ReflexEngine {
         info!(intent = intent, "Processing command");
         let start = Instant::now();
 
+        if let Some(reflex) = self.builtin_with_argument(intent)? {
+            return self.execute_reflex(&reflex, intent, MatchType::Builtin);
+        }
         let match_result = match_reflex(&self.conn, &self.embedder, intent)?;
 
         let execution = match match_result {
@@ -366,18 +463,13 @@ impl ReflexEngine {
         self.check_veto(&reflex.intent, &reflex.action)?;
 
         let is_builtin = is_builtin_intent(&reflex.intent);
-
-        let output = if is_builtin {
-            dispatch_builtin(&reflex.intent, &reflex.action, input)?
-        } else {
-            self.execute_action_sql(&reflex.action, input)?
-        };
+        let result = self.run_action(&reflex.intent, &reflex.action, input);
+        self.confidence_update(&reflex.id, result.is_ok())?;
+        let output = result?;
 
         let latency_ms = start.elapsed().as_millis() as i64;
 
         schema::increment_reflex_invoke(&self.conn, &reflex.id)?;
-        self.confidence_update(&reflex.id, true)?;
-
         schema::log_action(
             &self.conn,
             &reflex.id,
@@ -415,13 +507,9 @@ impl ReflexEngine {
         // SECURITY: Run veto check before any execution
         self.check_veto(&reflex.intent, &reflex.action_sql)?;
 
-        let is_builtin = is_builtin_intent(&reflex.intent);
-
-        let output = if is_builtin {
-            dispatch_builtin(&reflex.intent, &reflex.action_sql, input)?
-        } else {
-            self.execute_action_sql(&reflex.action_sql, input)?
-        };
+        let result = self.run_action(&reflex.intent, &reflex.action_sql, input);
+        self.confidence_update(&reflex.id, result.is_ok())?;
+        let output = result?;
 
         let latency_ms = start.elapsed().as_millis() as i64;
 
@@ -452,6 +540,14 @@ impl ReflexEngine {
     ///
     /// Returns `Ok(())` if the action is allowed or requires only confirmation;
     /// returns `Err(EngineError::Vetoed)` if the action is denied.
+    fn run_action(&self, intent: &str, action: &str, input: &str) -> EngineResult<String> {
+        if is_builtin_intent(intent) {
+            dispatch_builtin(intent, action, input)
+        } else {
+            self.execute_action_sql(action, input)
+        }
+    }
+
     fn check_veto(&self, intent: &str, action: &str) -> EngineResult<()> {
         // SECURITY: Run veto check before any execution
         let action_to_check = if is_builtin_intent(intent) {
@@ -481,7 +577,7 @@ impl ReflexEngine {
     /// Supports SELECT, INSERT, UPDATE, and DELETE queries.
     /// Dynamic SQL interpolation via `{{...}}` is **prohibited** for security.
     /// Shell commands are routed through the sandboxed executor.
-    fn execute_action_sql(&self, action_sql: &str, input: &str) -> EngineResult<String> {
+    fn execute_action_sql(&self, action_sql: &str, _input: &str) -> EngineResult<String> {
         debug!(action_sql = action_sql, "Executing action SQL");
 
         // SECURITY: Reject any action that interpolates user input into SQL or shell.
@@ -491,126 +587,105 @@ impl ReflexEngine {
             ));
         }
 
-        let normalized = action_sql.trim().to_uppercase();
-
-        if normalized.starts_with("SELECT") {
-            match self
+        // SQL is a statement keyword followed by white space, so that shell
+        // commands such as `update-grub` stay shell commands.
+        let keyword = action_sql
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        match keyword.as_str() {
+            "SELECT" => self.query_sql(action_sql),
+            "INSERT" | "UPDATE" | "DELETE" => self
                 .conn
-                .query_row(action_sql, [], |row| row.get::<_, String>(0))
-            {
-                Ok(result) => Ok(result),
-                Err(e) => {
-                    debug!(error = %e, "SQL execution failed — returning raw action");
-                    Ok(format!("Action: {}", action_sql))
-                }
+                .execute(action_sql, [])
+                .map(|rows| format!("OK: {} row(s) affected", rows))
+                .map_err(|e| EngineError::Execution(format!("SQL mutation failed: {}", e))),
+            _ => {
+                let action = action_sql.trim();
+                let command = action.strip_prefix('$').unwrap_or(action).trim();
+                self.execute_action_shell(command)
             }
-        } else if normalized.starts_with("INSERT")
-            || normalized.starts_with("UPDATE")
-            || normalized.starts_with("DELETE")
-        {
-            match self.conn.execute(action_sql, []) {
-                Ok(rows_affected) => Ok(format!("OK: {} row(s) affected", rows_affected)),
-                Err(e) => {
-                    debug!(error = %e, "SQL mutation failed");
-                    Err(EngineError::Execution(format!(
-                        "SQL mutation failed: {}",
-                        e
-                    )))
-                }
-            }
-        } else if action_sql.trim().starts_with("$") {
-            // Shell command: strip the leading '$' and execute via sandbox
-            let shell_cmd = action_sql.trim().strip_prefix('$').unwrap().trim();
-            self.execute_action_shell(shell_cmd, input)
-        } else {
-            // Unknown action type — attempt sandboxed shell execution
-            self.execute_action_shell(action_sql, input)
         }
     }
 
-    /// Execute a shell command through the sandbox.
-    ///
-    /// Uses the capability-based sandbox with restricted defaults.
-    /// Falls back to restricted `Command::new` if sandbox is unavailable.
-    fn execute_action_shell(&self, command: &str, _input: &str) -> EngineResult<String> {
-        debug!(command = command, "Executing action via sandbox");
+    /// All rows, columns separated by tabs, up to `MAX_ROWS` rows.
+    fn query_sql(&self, sql: &str) -> EngineResult<String> {
+        use rusqlite::types::ValueRef;
+        const MAX_ROWS: usize = 1000;
+        let mut statement = self.conn.prepare(sql)?;
+        let columns = statement.column_count();
+        let mut rows = statement.query([])?;
+        let mut lines = Vec::new();
+        while let Some(row) = rows.next()? {
+            if lines.len() == MAX_ROWS {
+                lines.push("[more rows not shown]".to_string());
+                break;
+            }
+            let mut fields = Vec::with_capacity(columns);
+            for i in 0..columns {
+                fields.push(match row.get_ref(i)? {
+                    ValueRef::Null => "NULL".to_string(),
+                    ValueRef::Integer(v) => v.to_string(),
+                    ValueRef::Real(v) => v.to_string(),
+                    ValueRef::Text(v) => String::from_utf8_lossy(v).into_owned(),
+                    ValueRef::Blob(v) => format!("[{} byte blob]", v.len()),
+                });
+            }
+            lines.push(fields.join("\t"));
+        }
+        Ok(lines.join("\n"))
+    }
 
-        // Build a restricted sandbox manifest
-        let manifest = crate::security::sandbox::CapabilityManifest::new("reflex-shell")
-            .with_capability(crate::security::sandbox::Capability::FilesystemRead)
-            .with_capability(crate::security::sandbox::Capability::Subprocess)
+    /// Run a shell command in the bwrap sandbox. If the sandbox cannot be set
+    /// up nothing runs, unless [`set_run_without_sandbox`](Self::set_run_without_sandbox)
+    /// was called.
+    fn execute_action_shell(&self, command: &str) -> EngineResult<String> {
+        use crate::security::sandbox::{self, Capability, CapabilityManifest};
+        if command.is_empty() {
+            return Err(EngineError::Execution("Empty shell command".into()));
+        }
+        let manifest = CapabilityManifest::new("reflex-shell")
+            .with_capability(Capability::FilesystemRead)
+            .with_capability(Capability::Subprocess)
             .with_read_path("/usr")
             .with_read_path("/bin")
             .with_read_path("/lib")
             .with_read_path("/tmp")
             .with_read_path(".");
-
-        match crate::security::sandbox::build_sandbox(&manifest) {
-            Ok(config) => {
-                match crate::security::sandbox::execute_sandboxed(command, &config) {
-                    Ok(status) if status.success() => {
-                        Ok(format!("Sandboxed command executed: {}", command))
-                    }
-                    // Failed inside the sandbox: say so, and do not run it again outside.
-                    Ok(status) => Err(EngineError::Execution(format!(
-                        "Sandboxed command '{}' failed ({})",
-                        command, status
-                    ))),
-                    Err(e) => {
-                        // Sandbox unavailable — fall back to restricted direct execution
-                        debug!(error = %e, "Sandbox execution failed, falling back to restricted Command");
-                        self.execute_shell_fallback(command)
-                    }
-                }
+        // Try the sandbox with a command that does nothing, so that a sandbox
+        // that cannot start is told apart from a command that fails.
+        let ready = sandbox::build_sandbox(&manifest).and_then(|config| {
+            let probe = sandbox::execute_sandboxed_output("true", &config)?;
+            if probe.status.success() {
+                Ok(config)
+            } else {
+                Err(sandbox::SandboxError::Execution(probe.stderr))
+            }
+        });
+        let output = match ready {
+            Ok(config) => sandbox::execute_sandboxed_output(command, &config)
+                .map_err(|e| EngineError::Execution(e.to_string()))?,
+            Err(_) if self.run_without_sandbox => {
+                warn!("running a shell action WITHOUT a sandbox");
+                run_unsandboxed(command)?
             }
             Err(e) => {
-                debug!(error = %e, "Sandbox build failed, falling back to restricted Command");
-                self.execute_shell_fallback(command)
+                return Err(EngineError::Execution(format!(
+                    "The sandbox could not be set up, so nothing was run ({}). Install bubblewrap, \
+                     or pass --run-without-sandbox to run with no isolation at all.",
+                    e.to_string().trim()
+                )))
             }
-        }
-    }
-
-    /// Fallback shell execution with restricted environment.
-    ///
-    /// Used when the sandbox (bwrap/landlock) is not available.
-    /// Runs the command with a minimal PATH and no inherited env vars.
-    fn execute_shell_fallback(&self, command: &str) -> EngineResult<String> {
-        // Parse command into binary + args (simple split on whitespace)
-        let parts: Vec<&str> = command.split_whitespace().collect();
-        if parts.is_empty() {
-            return Err(EngineError::Execution("Empty shell command".into()));
-        }
-
-        let binary = parts[0];
-        let args = &parts[1..];
-
-        let output = std::process::Command::new(binary)
-            .args(args)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", "/tmp")
-            .current_dir("/tmp")
-            .output()
-            .map_err(|e| {
-                EngineError::Execution(format!("Failed to execute '{}': {}", binary, e))
-            })?;
-
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-
+        };
         if output.status.success() {
-            // Truncate to 4 KiB
-            if stdout.len() > 4096 {
-                Ok(stdout[..4096].to_string())
-            } else {
-                Ok(stdout)
-            }
+            Ok(output.stdout)
         } else {
             Err(EngineError::Execution(format!(
-                "Command '{}' failed (exit {:?}): {}",
-                binary,
-                output.status.code(),
-                stderr.trim()
+                "Command '{}' failed ({}): {}",
+                command,
+                output.status,
+                output.stderr.trim()
             )))
         }
     }
@@ -769,11 +844,9 @@ fn builtin_system_info() -> EngineResult<String> {
     Ok(serde_json::to_string_pretty(&info).unwrap_or_else(|_| format!("{:?}", info)))
 }
 
-fn builtin_file_read(action: &str, input: &str) -> EngineResult<String> {
-    let path = extract_template_var(action, "path").unwrap_or_else(|| input.to_string());
-
-    // SECURITY: Validate path against traversal and sensitive locations
-    let canonical = std::path::Path::new(&path).canonicalize().map_err(|e| {
+fn builtin_file_read(path: &str) -> EngineResult<String> {
+    const MAX_BYTES: u64 = 1 << 20;
+    let canonical = std::path::Path::new(path).canonicalize().map_err(|e| {
         EngineError::Execution(format!("Path resolution failed for '{}': {}", path, e))
     })?;
 
@@ -798,39 +871,56 @@ fn builtin_file_read(action: &str, input: &str) -> EngineResult<String> {
         }
     }
 
-    let content = std::fs::read_to_string(&canonical)
-        .map_err(|e| EngineError::Execution(format!("Failed to read file '{}': {}", path, e)))?;
-
+    let failed = |e: std::io::Error| {
+        EngineError::Execution(format!("Failed to read file '{}': {}", path, e))
+    };
+    let meta = std::fs::metadata(&canonical).map_err(failed)?;
+    // A device or pipe could be read for ever.
+    if !meta.is_file() || meta.len() > MAX_BYTES {
+        return Err(EngineError::Execution(format!(
+            "'{path}' is not an ordinary file of at most {MAX_BYTES} bytes"
+        )));
+    }
+    let mut content = String::new();
+    std::io::Read::read_to_string(
+        &mut std::io::Read::take(std::fs::File::open(&canonical).map_err(failed)?, MAX_BYTES),
+        &mut content,
+    )
+    .map_err(failed)?;
     Ok(content)
 }
 
-fn builtin_file_write(action: &str, input: &str) -> EngineResult<String> {
-    let path = extract_template_var(action, "path").unwrap_or_else(|| "output.txt".to_string());
-
-    let content = extract_template_var(action, "content").unwrap_or_else(|| input.to_string());
-
-    // SECURITY: Restrict writes to safe directories only
-    let parent = std::path::Path::new(&path)
-        .parent()
-        .unwrap_or(std::path::Path::new("."));
-    let canonical_dir = parent
-        .canonicalize()
-        .unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let dir_str = canonical_dir.to_string_lossy();
-
-    const SAFE_DIRS: &[&str] = &["/tmp", "/var/tmp"];
-    if !SAFE_DIRS.iter().any(|d| dir_str.starts_with(d))
-        && !path.starts_with("./")
-        && !path.starts_with("output")
+/// Writes only under /tmp, /var/tmp or the current folder.
+fn builtin_file_write(argument: &str) -> EngineResult<String> {
+    use std::path::Path;
+    let (path, content) = argument.split_once(' ').unwrap_or((argument, ""));
+    let refused = || {
+        EngineError::Execution(
+            "File writes are restricted to /tmp, /var/tmp and the current folder".into(),
+        )
+    };
+    let target = Path::new(path);
+    let name = target.file_name().ok_or_else(refused)?;
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let parent = parent.canonicalize().map_err(|_| refused())?;
+    let here = std::env::current_dir().and_then(|d| d.canonicalize()).ok();
+    let allowed = parent.starts_with("/tmp")
+        || parent.starts_with("/var/tmp")
+        || here.is_some_and(|h| h.parent().is_some() && parent.starts_with(h));
+    let full = parent.join(name);
+    // A link could point anywhere.
+    if !allowed
+        || full
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
     {
-        return Err(EngineError::Execution(
-            "File writes are restricted to /tmp, /var/tmp, and relative paths".into(),
-        ));
+        return Err(refused());
     }
-
-    std::fs::write(&path, content)
+    std::fs::write(&full, content)
         .map_err(|e| EngineError::Execution(format!("Failed to write file '{}': {}", path, e)))?;
-
     Ok(format!("Successfully wrote to {}", path))
 }
 
@@ -858,9 +948,7 @@ fn builtin_process_list() -> EngineResult<String> {
         .unwrap_or_else(|_| "No processes found".to_string()))
 }
 
-fn builtin_process_kill(action: &str, input: &str) -> EngineResult<String> {
-    let pid_str = extract_template_var(action, "pid").unwrap_or_else(|| input.to_string());
-
+fn builtin_process_kill(pid_str: &str) -> EngineResult<String> {
     let pid: u32 = pid_str
         .trim()
         .parse()
@@ -897,78 +985,57 @@ fn builtin_process_kill(action: &str, input: &str) -> EngineResult<String> {
     }
 }
 
-fn builtin_network_ping(action: &str, input: &str) -> EngineResult<String> {
-    let host = extract_template_var(action, "host").unwrap_or_else(|| input.to_string());
-
-    let timeout = extract_template_var(action, "timeout_ms")
-        .and_then(|t| t.parse::<u64>().ok())
-        .unwrap_or(5000);
-
-    let output = std::process::Command::new("ping")
-        .args(["-c", "1", "-W", &format!("{}", timeout / 1000), &host])
-        .output()
-        .map_err(|e| EngineError::Execution(format!("Failed to ping '{}': {}", host, e)))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-
+fn builtin_network_ping(host: &str) -> EngineResult<String> {
+    let mut command = std::process::Command::new("ping");
+    command.args(["-c", "1", "-W", "5", "--", host]);
+    let output = run_program(command, "ping")?;
     if output.status.success() {
-        Ok(stdout)
+        Ok(output.stdout)
     } else {
-        Ok(format!("Ping failed: {}", stderr))
+        Err(EngineError::Execution(format!(
+            "Ping failed: {}{}",
+            output.stdout, output.stderr
+        )))
     }
 }
 
-fn builtin_git_status(action: &str, input: &str) -> EngineResult<String> {
-    let repo_path = extract_template_var(action, "repo_path").unwrap_or_else(|| input.to_string());
-
-    let output = std::process::Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(&repo_path)
-        .output()
-        .map_err(|e| EngineError::Execution(format!("Failed to run git status: {}", e)))?;
-
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
-}
-
-fn builtin_git_diff(action: &str, _input: &str) -> EngineResult<String> {
-    let repo_path = extract_template_var(action, "repo_path").unwrap_or_else(|| ".".to_string());
-
-    let revision = extract_template_var(action, "revision").unwrap_or_else(|| "HEAD".to_string());
-
-    let output = std::process::Command::new("git")
-        .args(["diff", &revision])
-        .current_dir(&repo_path)
-        .output()
-        .map_err(|e| EngineError::Execution(format!("Failed to run git diff: {}", e)))?;
-
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+/// git with the hooks that a repository's own config could use turned off.
+fn builtin_git(repo: &str, args: &[&str]) -> EngineResult<String> {
+    let mut command = std::process::Command::new("git");
+    command.args(["-c", "core.fsmonitor=false"]).args(args);
+    if !repo.is_empty() {
+        command.current_dir(repo);
+    }
+    let output = run_program(command, "git")?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(EngineError::Execution(format!(
+            "git failed: {}",
+            output.stderr
+        )))
+    }
 }
 
 fn builtin_docker_ps() -> EngineResult<String> {
-    let output = std::process::Command::new("docker")
-        .args([
-            "ps",
-            "--format",
-            "{{.ID}}\\t{{.Image}}\\t{{.Status}}\\t{{.Names}}",
-        ])
-        .output()
-        .map_err(|e| EngineError::Execution(format!("Failed to run docker ps: {}", e)))?;
-
+    let mut command = std::process::Command::new("docker");
+    command.args([
+        "ps",
+        "--format",
+        "{{.ID}}\\t{{.Image}}\\t{{.Status}}\\t{{.Names}}",
+    ]);
+    let output = run_program(command, "docker ps")?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(EngineError::Execution(format!(
             "docker ps failed: {}",
-            stderr
+            output.stderr
         )));
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    Ok(output.stdout)
 }
 
-fn builtin_env_get(action: &str, input: &str) -> EngineResult<String> {
-    let var_name = extract_template_var(action, "name").unwrap_or_else(|| input.to_string());
-
+fn builtin_env_get(var_name: &str) -> EngineResult<String> {
     // SECURITY: Only allow reading from a safe allowlist
     const SAFE_VARS: &[&str] = &[
         "HOME",
@@ -984,31 +1051,15 @@ fn builtin_env_get(action: &str, input: &str) -> EngineResult<String> {
         "LOGNAME",
         "COLORTERM",
     ];
-    if !SAFE_VARS.contains(&var_name.as_str()) {
+    if !SAFE_VARS.contains(&var_name) {
         return Err(EngineError::Execution(format!(
             "Reading environment variable '{}' is not permitted — only safe variables are allowed",
             var_name
         )));
     }
 
-    match std::env::var(&var_name) {
+    match std::env::var(var_name) {
         Ok(value) => Ok(format!("{}={}", var_name, value)),
         Err(_) => Ok(format!("Environment variable '{}' not set", var_name)),
-    }
-}
-
-/// Extract a template variable like {{path}} from an action string.
-///
-/// Parses `{{var_name}}` patterns from the action template and returns
-/// Some if the pattern exists, None if it doesn't. The actual value
-/// substitution is handled by the builtin functions using the input.
-fn extract_template_var(action: &str, var_name: &str) -> Option<String> {
-    let pattern = format!("{{{{{}}}}}", var_name); // e.g. "{{path}}"
-    if action.contains(&pattern) {
-        // The template var exists — return the pattern to signal it was found.
-        // The actual value comes from the input parameter in the caller.
-        Some(pattern)
-    } else {
-        None
     }
 }

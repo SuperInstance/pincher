@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tracing::{debug, info, instrument, warn};
 
@@ -211,7 +211,10 @@ pub fn pack_nail(db_path: &Path, output: &Path) -> PackResult<()> {
 
     // Stage 1: Copy the database
     let db_copy = temp_path.join("reflexes.db");
-    fs::copy(db_path, &db_copy)?;
+    // A plain file copy would leave out writes still in the write-ahead log.
+    rusqlite::Connection::open(db_path)
+        .and_then(|c| c.execute("VACUUM INTO ?1", [db_copy.to_string_lossy()]))
+        .map_err(|e| PackError::Database(format!("Failed to snapshot the database: {e}")))?;
 
     // Stage 2: Create identity.json
     let identity = AgentIdentity::default();
@@ -281,6 +284,9 @@ pub fn unpack_nail(nail_path: &Path, output_dir: &Path) -> PackResult<()> {
 
     // Verify checksums
     let manifest_path = output_dir.join("manifest.json");
+    if !output_dir.join("reflexes.db").is_file() {
+        return Err(PackError::MissingFile("reflexes.db".to_string()));
+    }
     if manifest_path.exists() {
         let manifest: NailManifest = serde_json::from_str(&fs::read_to_string(&manifest_path)?)?;
 
@@ -328,7 +334,7 @@ pub fn unpack_nail(nail_path: &Path, output_dir: &Path) -> PackResult<()> {
             "Nail archive verified and unpacked"
         );
     } else {
-        warn!("No manifest.json found in nail archive — skipping verification");
+        return Err(PackError::MissingFile("manifest.json".to_string()));
     }
 
     Ok(())
@@ -440,6 +446,9 @@ fn create_tar_zst(source_dir: &Path, output_path: &Path) -> PackResult<()> {
     Ok(())
 }
 
+/// Largest total size an archive may unpack to.
+const MAX_UNPACKED: u64 = 1 << 30;
+
 /// Extract a tar.zst archive to a directory.
 fn extract_tar_zst(archive_path: &Path, output_dir: &Path) -> PackResult<()> {
     debug!(archive = ?archive_path, output = ?output_dir, "Extracting tar.zst archive");
@@ -451,11 +460,38 @@ fn extract_tar_zst(archive_path: &Path, output_dir: &Path) -> PackResult<()> {
     let decoder = zstd::Decoder::new(buf_reader)
         .map_err(|e| PackError::Compression(format!("Failed to create zstd decoder: {}", e)))?;
 
-    // Extract tar archive
+    // Only the files `pack_nail` writes, only as ordinary files, and no more
+    // than `MAX_UNPACKED` bytes in all.
     let mut tar_archive = tar::Archive::new(decoder);
-    tar_archive
-        .unpack(output_dir)
-        .map_err(|e| PackError::Compression(format!("Failed to extract tar: {}", e)))?;
+    let extract = |e: std::io::Error| PackError::Compression(format!("Failed to extract tar: {e}"));
+    let mut left = MAX_UNPACKED;
+    for entry in tar_archive.entries().map_err(extract)? {
+        let mut entry = entry.map_err(extract)?;
+        if entry.header().entry_type().is_dir() {
+            continue;
+        }
+        let path = entry.path().map_err(extract)?.into_owned();
+        let name: PathBuf = path
+            .components()
+            .filter(|c| *c != std::path::Component::CurDir)
+            .collect();
+        let known = [
+            "manifest.json",
+            "reflexes.db",
+            "identity.json",
+            "config.toml",
+        ];
+        if !entry.header().entry_type().is_file() || !known.iter().any(|k| name == Path::new(k)) {
+            return Err(PackError::Compression(format!(
+                "Unexpected entry in archive: {}",
+                path.display()
+            )));
+        }
+        left = left.checked_sub(entry.size()).ok_or_else(|| {
+            PackError::Compression(format!("Archive unpacks to more than {MAX_UNPACKED} bytes"))
+        })?;
+        entry.unpack(output_dir.join(name)).map_err(extract)?;
+    }
 
     debug!("tar.zst archive extracted successfully");
     Ok(())

@@ -263,7 +263,7 @@ impl VetoEngine {
 
             VetoRule::ForbiddenPath { path } => {
                 for context_path in &context.paths {
-                    if context_path.starts_with(path) || context_path == path {
+                    if Path::new(context_path).starts_with(path) {
                         debug!(path = path, "Forbidden path matched");
                         return Ok(VetoDecision::Deny(format!(
                             "Access to path '{}' is forbidden",
@@ -272,7 +272,7 @@ impl VetoEngine {
                     }
                 }
                 // Also check if the action references the forbidden path
-                if action.contains(path) {
+                if references_path(action, path) {
                     debug!(path = path, "Forbidden path referenced in action");
                     return Ok(VetoDecision::Deny(format!(
                         "Action references forbidden path: '{}'",
@@ -337,6 +337,23 @@ struct VetoConfig {
 }
 
 /// Generate the default set of safety veto rules.
+/// Whether `action` names the system path `path` itself or something under it.
+/// `~/development` does not name `/dev`, and `/dev/null` is always fine.
+/// This is a word check on the text of a command. It is easy to get around and
+/// is not a security boundary.
+fn references_path(action: &str, path: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || "_-.~".contains(c);
+    action.match_indices(path).any(|(i, found)| {
+        let before = action[..i].chars().next_back();
+        let rest = &action[i + found.len()..];
+        let after = rest.chars().next();
+        !before.is_some_and(part)
+            && (path.ends_with('/')
+                || !after.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-'))
+            && !(path == "/dev" && rest.starts_with("/null"))
+    })
+}
+
 fn default_veto_rules() -> Vec<VetoRule> {
     vec![
         // Block destructive rm commands
