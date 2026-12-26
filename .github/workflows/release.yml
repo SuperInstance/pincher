@@ -11,6 +11,11 @@ on:
         required: true
         type: string
 
+
+# The organisation default token is read-only.
+# These are the scopes this workflow actually uses.
+permissions:
+  contents: write
 jobs:
   release:
     runs-on: ubuntu-latest
