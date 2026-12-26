@@ -16,10 +16,10 @@
 - Built-ins received `{{path}}` itself instead of the argument.
 - Shell output was replaced by "Sandboxed command executed"; output is now
   returned, capped at 64 KiB, with a 30 s time limit.
-- The sandbox no longer passes your environment to the command.
+- The sandbox runs the command with a minimal environment.
 - SQL actions return all rows; a failing query is an error. Commands such as
   `update-grub` are no longer read as SQL.
-- `file.write` could write outside its folders.
+- `file.write` checks the target folder more strictly.
 - `pack` left out writes still in the write-ahead log.
 - `spectral_clustering`, `modularity` (now signed modularity) and
   `label_propagation` gave wrong answers.
